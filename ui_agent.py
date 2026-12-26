@@ -1,5 +1,6 @@
 """Chat turn controller for the local Streamlit Agent UI."""
 
+from drive_protocol import THRESHOLD
 from copy import deepcopy
 import json
 
@@ -54,7 +55,7 @@ def run_chat_turn(
     api_key=None,
     base_url=None,
     image_context="当前没有图片信息。",
-    default_threshold=0.30,
+    default_threshold=THRESHOLD,
     segment_callback=None,
     comparison_context="当前没有与这张图匹配的人工金标对比结果。",
     allow_tools=True,

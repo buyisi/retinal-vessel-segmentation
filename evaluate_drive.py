@@ -1,9 +1,6 @@
-"""Multi-metric evaluation on the ten-image DRIVE training validation split.
+"""Fixed-threshold DRIVE validation with auxiliary threshold curves."""
 
-The held-out images are the last ten entries from the same glob sequence used by
-train.py. Metrics are computed only inside each image's field-of-view mask.
-"""
-
+from drive_protocol import VALID, SIZE, THRESHOLD, pairs, mask, input_tensor, restore, binary
 import argparse
 import csv
 import hashlib
@@ -19,11 +16,8 @@ from monai.networks.nets import UNet
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-IMAGE_ROOT = PROJECT_ROOT / "data" / "DRIVE" / "training" / "images"
-LABEL_ROOT = PROJECT_ROOT / "data" / "DRIVE" / "training" / "1st_manual"
-MASK_ROOT = PROJECT_ROOT / "data" / "DRIVE" / "training" / "mask"
-OUTPUT_ROOT = PROJECT_ROOT / "outputs" / "evaluation"
-MODEL_SIZE = (512, 512)
+OUTPUT_ROOT = PROJECT_ROOT / "outputs" / "evaluation_v11"
+MODEL_SIZE = SIZE
 THRESHOLDS = tuple(round(value / 100, 2) for value in range(5, 100, 5))
 
 
@@ -38,10 +32,6 @@ def make_model(device):
     ).to(device)
 
 
-def _image_id(path):
-    return Path(path).stem.split("_")[0]
-
-
 def _sha256_file(path):
     digest = hashlib.sha256()
     with Path(path).open("rb") as file:
@@ -51,40 +41,7 @@ def _sha256_file(path):
 
 
 def get_validation_pairs():
-    """Match labels and FOV masks by ID while retaining train.py's image order."""
-    image_files = list(Path(IMAGE_ROOT).glob("*training.tif"))
-    label_files = list(Path(LABEL_ROOT).glob("*manual1.gif"))
-
-    if len(image_files) != 20 or len(label_files) != 20:
-        raise RuntimeError(
-            "Expected 20 DRIVE training images and 20 first-observer labels; "
-            f"found {len(image_files)} images and {len(label_files)} labels."
-        )
-
-    labels_by_id = {}
-    for label_path in label_files:
-        label_id = _image_id(label_path)
-        if label_id in labels_by_id:
-            raise RuntimeError(f"Duplicate label ID: {label_id}")
-        labels_by_id[label_id] = label_path
-
-    pairs = []
-    for image_path in image_files:
-        image_id = _image_id(image_path)
-        label_path = labels_by_id.get(image_id)
-        if label_path is None:
-            raise RuntimeError(f"No manual label matches image ID {image_id}.")
-
-        fov_path = MASK_ROOT / f"{image_path.stem}_mask.gif"
-        if not fov_path.is_file():
-            raise FileNotFoundError(f"FOV mask not found: {fov_path}")
-        pairs.append((image_id, image_path, label_path, fov_path))
-
-    # train.py takes images[-10:] for validation. Keep that exact ordering.
-    validation_pairs = pairs[-10:]
-    if len(validation_pairs) != 10:
-        raise RuntimeError(f"Expected 10 validation pairs, found {len(validation_pairs)}.")
-    return validation_pairs
+    return list(pairs(VALID))
 
 
 def _sync_if_cuda(device):
@@ -231,29 +188,11 @@ def evaluate_model(weights_path=None, output_dir=None):
         image_results = []
         for image_id, image_path, label_path, fov_path in validation_pairs:
             with Image.open(image_path) as opened_image:
-                base_image = opened_image.convert("RGB").resize(
-                    MODEL_SIZE, Image.Resampling.BICUBIC
-                )
-            image_array = np.asarray(base_image, dtype=np.float32) / 255.0
-            image_tensor = torch.from_numpy(
-                image_array.transpose((2, 0, 1))
-            ).unsqueeze(0).to(device)
-
-            with Image.open(label_path) as opened_label:
-                target = np.asarray(
-                    opened_label.convert("L").resize(
-                        MODEL_SIZE, Image.Resampling.NEAREST
-                    )
-                ) > 0
-            with Image.open(fov_path) as opened_mask:
-                valid = np.asarray(
-                    opened_mask.convert("L").resize(
-                        MODEL_SIZE, Image.Resampling.NEAREST
-                    )
-                ) > 0
-
-            if target.shape != valid.shape or target.shape != MODEL_SIZE[::-1]:
-                raise RuntimeError(f"Unexpected label or FOV dimensions for {image_id}.")
+                base_image = opened_image.convert("RGB")
+            image_tensor = input_tensor(base_image).unsqueeze(0).to(device)
+            target, valid = mask(label_path), mask(fov_path)
+            if target.shape != valid.shape or target.shape != base_image.size[::-1]:
+                raise ValueError(f"Misaligned masks for {image_id}")
 
             _sync_if_cuda(device)
             inference_started = perf_counter()
@@ -267,7 +206,7 @@ def evaluate_model(weights_path=None, output_dir=None):
                     "base_image": base_image,
                     "target": target,
                     "valid": valid,
-                    "probability": probability,
+                    "probability": restore(probability, base_image.size),
                     "inference_seconds": inference_seconds,
                 }
             )
@@ -276,7 +215,7 @@ def evaluate_model(weights_path=None, output_dir=None):
     rows_by_threshold = {threshold: [] for threshold in THRESHOLDS}
     for image_result in image_results:
         for threshold in THRESHOLDS:
-            prediction = image_result["probability"] >= threshold
+            prediction = binary(image_result["probability"], threshold)
             counts = _counts(
                 prediction,
                 image_result["target"],
@@ -297,14 +236,7 @@ def evaluate_model(weights_path=None, output_dir=None):
         _summarize_threshold(threshold, rows_by_threshold[threshold])
         for threshold in THRESHOLDS
     ]
-    best_summary = max(
-        summary_rows,
-        key=lambda row: (
-            row["macro_dice"],
-            -abs(row["threshold"] - 0.30),
-        ),
-    )
-    selected_threshold = best_summary["threshold"]
+    selected_threshold = THRESHOLD
     selected_rows = [
         row for row in rows_by_threshold[selected_threshold]
     ]
@@ -367,7 +299,7 @@ def evaluate_model(weights_path=None, output_dir=None):
     metadata = {
         "evaluation_type": "validation",
         "split_description": (
-            "Last 10 DRIVE training images in the same glob order used by train.py; "
+            "IDs 31-40, original resolution, float32 bilinear probability resize; "
             "metrics use only pixels inside each FOV mask."
         ),
         "validation_image_ids": [pair[0] for pair in validation_pairs],
@@ -375,7 +307,7 @@ def evaluate_model(weights_path=None, output_dir=None):
         "device": str(device),
         "weights_file": weights_path.name,
         "weights_sha256": _sha256_file(weights_path),
-        "best_threshold_by_macro_dice": selected_threshold,
+        "fixed_threshold": selected_threshold,
         "warning": (
             "This is validation-set model-selection evidence, not an independent test score. "
             "The local DRIVE test folder has no vessel ground-truth labels."
@@ -397,8 +329,8 @@ def evaluate_model(weights_path=None, output_dir=None):
         "validation_image_ids": metadata["validation_image_ids"],
         "summary_rows": summary_rows,
         "per_image_rows": per_image_rows,
-        "best_threshold": selected_threshold,
-        "best_summary": best_summary,
+        "fixed_threshold": selected_threshold,
+        "fixed_summary": next(r for r in summary_rows if r["threshold"] == THRESHOLD),
         "latency": latency,
         "error_examples": error_files,
         "per_image_csv": str(per_image_csv),
@@ -427,7 +359,7 @@ def main():
     report = evaluate_model(weights_path=args.weights, output_dir=args.output_dir)
     print("Evaluation split: 10-image DRIVE training validation set (FOV only)")
     print(f"Device: {report['device']}")
-    print(f"Best validation threshold by macro Dice: {report['best_threshold']:.2f}")
+    print(f"Fixed comparison threshold: {report['fixed_threshold']:.2f}")
     print(
         "threshold  macro_Dice  macro_IoU  macro_Sens  macro_Prec  macro_Spec  "
         "pooled_Dice"

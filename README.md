@@ -18,14 +18,14 @@ This repository will detail how you can train and deploy a U-Net for retinal ves
 
 For training the algorithm, first download the [DRIVE dataset](https://drive.grand-challenge.org/Download/) and place the files under `data/`. You'll need to sign up for the Challenge through [grand-challenge.org](https://grand-challenge.org) to access the link to the dataset.
 
-Start training your algorithm by executing the following:
+For the original training workflow only (overwrites the default local weights):
 ```bash
 python train.py
 ```
 
 ## Pre-trained weights
 
-Pre-trained weights are available in this repository under the name `best_metric_model_segmentation2d_dict.pth`.
+Supply your own local weights under the name `best_metric_model_segmentation2d_dict.pth`.
 
 ## Inference
 
@@ -49,7 +49,7 @@ $env:RETINA_EPOCHS = "100"
 .\.venv\Scripts\python.exe .\evaluate_drive.py
 ```
 
-评估使用训练集最后 10 张照片作为验证集，并应用视野遮罩。阈值结果仅代表这组验证图，不等于官方测试成绩。
+评估使用训练集编号 31–40 的 10 张照片作为验证集，并应用视野遮罩。阈值结果仅代表这组验证图，不等于官方测试成绩。
 
 ### 预测一张 DRIVE 图片
 
@@ -93,22 +93,46 @@ Agent 默认使用 deepseek-v4.1-flash，也可以设置 ZHIQIAO_MODEL。一次�
 
 ### 多指标模型评价
 
-在页面打开“模型评价”，点击“运行验证集多指标评价”。评价使用 DRIVE 训练集最后 10 张验证图，只统计 FOV 视野内像素，并扫描 0.05 到 0.95 的阈值。页面展示逐图 Dice、IoU、敏感度、精确率、特异度、Accuracy、宏平均/像素汇总、阈值曲线、典型错误叠加图和推理速度。Accuracy 受背景像素占比影响，不能单独作为结论。
+在页面打开“模型评价”，点击“运行验证集多指标评价”。评价使用 DRIVE 训练集编号 31–40 的验证图，只统计 FOV 视野内像素，并扫描 0.05 到 0.95 的阈值。页面展示逐图 Dice、IoU、敏感度、精确率、特异度、Accuracy、宏平均/像素汇总、阈值曲线、典型错误叠加图和推理速度。Accuracy 受背景像素占比影响，不能单独作为结论。
 
-报告保存到 `outputs/evaluation/`：
+报告保存到 `outputs/evaluation_v11/`：
 - `per_image_metrics.csv`：逐图、逐阈值指标；
 - `threshold_summary.csv`：各阈值的宏平均和 pooled 指标；
-- `evaluation_report.json`：数据划分、候选阈值、耗时和错误案例信息；
+- `evaluation_report.json`：数据划分、固定阈值、耗时和错误案例信息；
 - `error_*.png`：Dice 最低、中位和最高样本的错误叠加图（绿=预测正确血管，红=误画，蓝=漏画）。
 
 也可以在 PowerShell 主目录运行：
     .\.venv\Scripts\python.exe .\evaluate_drive.py
 
-当前 test 目录只有图片和 FOV 遮罩，没有本地人工血管标注，因此该页面显示的是验证集调参证据，不是独立 test 分数。候选阈值根据验证集 macro Dice 选出，不能将同一验证集上的最佳分数冒充独立测试成绩。所有结果仅用于算法学习，不是临床诊断或临床合格判断。
+正式评分固定为 0.35。阈值来自历史验证集，扫描曲线只供观察。单图页面可调整阈值，不改变批量评价。用于选择阈值和权重的验证集不能提供独立测试分数。
 
-### 当前基线结果（验证集）
+### B0 实验复现
 
-在当前权重、10 张验证图和 FOV 内评价下，阈值 0.30 的 macro Dice 为 0.6131、IoU 为 0.4438、敏感度为 0.8583、精确率为 0.4784、特异度为 0.8683。阈值扫描中，0.35 的 macro Dice 最高，为 0.6496；对应 IoU 0.4832、敏感度 0.8210、精确率 0.5393、特异度 0.9013。它体现了敏感度与精确率之间的取舍，只是验证集候选阈值，不能当独立测试结果或临床结论。
+保留原版 train.py 供学习。正式实验使用独立入口，默认权重和之前的训练结果均保留。先准备 DRIVE 训练数据和本地 V1.0 权重。汇总脚本另需 scikit-learn。
+
+```powershell
+.\.venv\Scripts\python.exe drive_protocol.py
+.\.venv\Scripts\python.exe evaluate_drive.py --weights models/baselines/V1.0/best_metric_model_segmentation2d_dict.pth --output-dir outputs/E04
+.\.venv\Scripts\python.exe train_baseline.py
+# 将 RUN_ID 换成上一步生成的时间戳目录名
+.\.venv\Scripts\python.exe baseline_summary.py outputs/E05/RUN_ID
+```
+
+编号 21–30 用于训练，31–40 用于验证。按编号配对并记录文件校验值。输入为双三次缩放的 RGB 512×512，除以 255。训练标签采用最近邻插值，训练使用全图 BCE，不做增强。验证时将浮点概率双线性还原到原图尺寸，再按 ≥0.35 二值化，只在 FOV 内逐图评分。
+
+每个种子从零训练 200 轮，批大小 4，Adam 学习率 0.001，权重衰减 0.00005。保存验证集平均 Dice 最高的权重，同分取最早一轮。各次运行分别保存 history.csv、best.pth 和评价报告。比较表中 AP 为逐图平均精度的均值，vessel_band 为真实血管中预测概率落在 [0.35, 0.40) 的比例，先逐图计算再平均。
+
+### V1.1 内部验证记录
+
+| 模型 / 种子 | 保存轮次 | Dice | IoU | 灵敏度 | 精确率 | AP | vessel_band |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| V1.0 重评 | 未核实 | 0.6684 | 0.5044 | 0.8130 | 0.5694 | 0.6520 | 72.37% |
+| B0 / 42 | 199 | 0.6693 | 0.5058 | 0.7999 | 0.5794 | 0.7734 | 1.59% |
+| B0 / 123 | 137 | 0.7198 | 0.5650 | 0.7148 | 0.7296 | 0.7708 | 8.20% |
+| B0 / 2026 | 194 | 0.6692 | 0.5050 | 0.8180 | 0.5693 | 0.7809 | 1.55% |
+| B0 均值 | — | 0.6861 | 0.5253 | 0.7776 | 0.6261 | 0.7750 | 3.78% |
+
+B0 的 Dice 种子间样本标准差为 0.0292。V1.0 的旧版 512×512 评分为 0.6496，同一权重还原至原分辨率后得到 0.6684。历史训练条件未完全核实。后续消融以 B0 的对应种子为对照，保留固定阈值。三次训练共用同一组验证图，结果不能代表独立测试表现。
 
 ### 人工金标对比
 

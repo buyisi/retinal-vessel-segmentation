@@ -8,3 +8,9 @@ data/
 .venv/
 
 models/
+
+outputs/
+__pycache__/
+*.pyc
+.env*
+.streamlit/secrets.toml

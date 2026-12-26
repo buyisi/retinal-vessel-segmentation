@@ -9,13 +9,14 @@ from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image
-from monai.networks.nets import UNet
+from drive_protocol import THRESHOLD, input_tensor, restore, binary, mask
+from evaluate_drive import make_model
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
-def segment_image(image_path, output_path=None, weights_path=None, threshold=0.3):
+def segment_image(image_path, output_path=None, weights_path=None, threshold=THRESHOLD):
     """Segment vessels in one image and return paths plus run information."""
     image_path = Path(image_path)
     if not image_path.is_absolute():
@@ -48,19 +49,9 @@ def segment_image(image_path, output_path=None, weights_path=None, threshold=0.3
 
     image = Image.open(image_path).convert("RGB")
     original_size = image.size
-    resized = image.resize((512, 512), resample=Image.Resampling.BICUBIC)
-    image_array = np.asarray(resized, dtype=np.float32) / 255.0
-    image_tensor = torch.from_numpy(image_array.transpose((2, 0, 1))).unsqueeze(0)
-
+    image_tensor = input_tensor(image).unsqueeze(0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = UNet(
-        spatial_dims=2,
-        in_channels=3,
-        out_channels=1,
-        channels=(16, 32, 64, 128, 256),
-        strides=(2, 2, 2, 2),
-        num_res_units=2,
-    ).to(device)
+    model = make_model(device)
     state = torch.load(weights_path, map_location=device, weights_only=True)
     model.load_state_dict(state)
     model.eval()
@@ -69,24 +60,22 @@ def segment_image(image_path, output_path=None, weights_path=None, threshold=0.3
         logits = model(image_tensor.to(device))
         probability = torch.sigmoid(logits)[0, 0].cpu().numpy()
 
-    probability_image = Image.fromarray(np.uint8(np.clip(probability, 0, 1) * 255))
-    probability_image = probability_image.resize(original_size, resample=Image.Resampling.BILINEAR)
-    probability_array = np.asarray(probability_image, dtype=np.uint8)
+    probability_array = restore(probability, original_size)
     possible_masks = [
         PROJECT_ROOT / "data" / "DRIVE" / "test" / "mask" / f"{image_path.stem}_mask.gif",
         PROJECT_ROOT / "data" / "DRIVE" / "training" / "mask" / f"{image_path.stem}_mask.gif",
     ]
     fov_path = next((path for path in possible_masks if path.is_file()), None)
     if fov_path is not None:
-        fov_image = Image.open(fov_path).convert("L").resize(original_size, resample=Image.Resampling.NEAREST)
-        field_of_view = np.asarray(fov_image) > 0
-        probability_array = probability_array.copy()
-        probability_array[~field_of_view] = 0
+        field_of_view = mask(fov_path)
+        if field_of_view.shape != probability_array.shape:
+            raise ValueError("FOV size mismatch")
+        probability_array = np.where(field_of_view, probability_array, 0)
 
-    prediction_array = (probability_array >= int(threshold * 255)).astype(np.uint8) * 255
-    Image.fromarray(probability_array).save(probability_path)
+    prediction_array = binary(probability_array, threshold).astype(np.uint8) * 255
+    Image.fromarray(np.uint8(np.clip(probability_array, 0, 1) * 255)).save(probability_path)
     Image.fromarray(prediction_array).save(output_path)
-    vessel_percent = float((prediction_array > 0).mean() * 100)
+    vessel_percent = float(100 * np.count_nonzero(prediction_array) / (field_of_view.sum() if fov_path else prediction_array.size))
 
     return {
         "input_image": str(image_path),
@@ -106,7 +95,7 @@ def main():
     parser.add_argument("image", type=Path, help="Path to a DRIVE image, for example 01_test.tif")
     parser.add_argument("--output", type=Path, default=None, help="Path for the binary prediction PNG")
     parser.add_argument("--weights", type=Path, default=None, help="Optional model-weight file")
-    parser.add_argument("--threshold", type=float, default=0.3)
+    parser.add_argument("--threshold", type=float, default=THRESHOLD)
     args = parser.parse_args()
 
     result = segment_image(

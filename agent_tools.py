@@ -1,5 +1,6 @@
 """A small, local tool that lets an LLM request DRIVE vessel segmentation."""
 
+from drive_protocol import THRESHOLD
 from pathlib import Path
 
 
@@ -22,7 +23,7 @@ SEGMENT_IMAGE_TOOL = {
             "threshold": {
                 "type": "number",
                 "description": (
-                    "Probability threshold from 0 to 1. Use 0.3 unless the "
+                    "Probability threshold from 0 to 1. Use 0.35 unless the "
                     "user requests a different threshold."
                 ),
             },
@@ -70,7 +71,7 @@ def execute_tool(tool_name, arguments, image_path):
     if not isinstance(arguments, dict):
         raise TypeError("Tool arguments must be a JSON object.")
 
-    threshold = arguments.get("threshold", 0.3)
+    threshold = arguments.get("threshold", THRESHOLD)
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
         raise TypeError("threshold must be a number.")
     if not 0.0 < float(threshold) < 1.0:

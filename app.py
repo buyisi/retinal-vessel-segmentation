@@ -1,5 +1,6 @@
 """Local retinal-vessel segmentation and Agent UI (Streamlit)."""
 
+from drive_protocol import THRESHOLD
 from hashlib import sha256
 import json
 from io import BytesIO
@@ -323,10 +324,10 @@ chat_history_key = (
 )
 
 threshold = st.sidebar.slider(
-    "分割阈值",
+    "单图探索阈值（不影响批量评价）",
     min_value=0.05,
     max_value=0.95,
-    value=0.30,
+    value=THRESHOLD,
     step=0.05,
     help="模型输出每个像素是血管的概率；达到阈值后标为血管。",
 )
@@ -929,7 +930,7 @@ with evaluation_tab:
         st.error(f"评价失败：{evaluation_error}")
 
     evaluation_report = st.session_state.get("evaluation_report")
-    if evaluation_report is None:
+    if not evaluation_report or "fixed_threshold" not in evaluation_report:
         st.info("点击上方按钮开始。此操作只运行本地模型，不调用智桥 API。")
     else:
         import pandas as pd
@@ -939,10 +940,17 @@ with evaluation_tab:
             f"设备 {evaluation_report['device']}。"
         )
         st.caption(
-            f"当前候选阈值是 {evaluation_report['best_threshold']:.2f}，"
-            "按验证集 macro Dice 选出；它是调参结果，不是独立测试结论。"
+            f"当前固定阈值是 {evaluation_report['fixed_threshold']:.2f}，"
+            "阈值扫描仅供观察，正式比较始终使用固定阈值。"
         )
 
+        fixed = evaluation_report["fixed_summary"]
+        for column, (label, metric) in zip(st.columns(4), [
+            ("Dice", "macro_dice"), ("IoU", "macro_iou"),
+            ("灵敏度", "macro_sensitivity"), ("精确率", "macro_precision")
+        ]):
+            column.metric(label, f"{fixed[metric]:.4f}")
+        st.caption("以上为固定阈值下的逐图平均值。下方曲线只用于观察阈值敏感性。")
         latency = evaluation_report["latency"]
         latency_a, latency_b, latency_c, latency_d = st.columns(4)
         latency_a.metric("模型载入", f"{latency['model_load_seconds']:.2f} 秒")
@@ -994,11 +1002,11 @@ with evaluation_tab:
         chart_df = summary_df.set_index("threshold")[chart_columns]
         st.line_chart(chart_df, width="stretch")
 
-        best_threshold = evaluation_report["best_threshold"]
+        fixed_threshold = evaluation_report["fixed_threshold"]
         selected_rows = [
             row
             for row in evaluation_report["per_image_rows"]
-            if abs(row["threshold"] - best_threshold) < 1e-9
+            if abs(row["threshold"] - fixed_threshold) < 1e-9
         ]
         selected_df = pd.DataFrame(selected_rows)
         per_image_columns = [
@@ -1012,7 +1020,7 @@ with evaluation_tab:
             "ground_truth_vessel_percent",
             "predicted_vessel_percent",
         ]
-        st.markdown("#### 每张图在候选阈值下的指标")
+        st.markdown("#### 每张图在固定阈值下的指标")
         st.dataframe(
             selected_df[per_image_columns],
             width="stretch",

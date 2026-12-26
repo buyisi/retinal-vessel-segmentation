@@ -92,7 +92,13 @@ def extra_fragments_per_1000(centerline, prediction):
 
 
 def thin_centerlines(baseline, candidate, cfg, variant):
-    """Exploratory recall on a fixed subset of native DRIVE reference skeletons."""
+    side = 592 if variant == "B8" else 512
+    groups = [(baseline, "b0", 512), (candidate, variant.lower(), side)]
+    return centerline_metrics(groups, cfg, candidate, extended=variant == "B10")
+
+
+def centerline_metrics(groups, cfg, output_dir, extended=False):
+    """Measure each run against the same native DRIVE reference skeletons."""
     import torch
     from scipy.ndimage import distance_transform_edt
     from skimage.morphology import skeletonize
@@ -103,10 +109,9 @@ def thin_centerlines(baseline, candidate, cfg, variant):
     if list(VALID) != cfg["validation"] or THRESHOLD != cfg["threshold"]:
         raise ValueError("Validation protocol changed")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    candidate_side = 592 if variant == "B8" else 512
     records = {}
     with torch.inference_mode():
-        for run, tag, side in [(baseline, "b0", 512), (candidate, variant.lower(), candidate_side)]:
+        for run, tag, side in groups:
             model = make_model(device, attention=tag == "b9", multiscale=tag == "b10").eval()
             data = []
             for image_id, (x, y, valid) in zip(VALID, samples(VALID, device, False, size=(side, side))):
@@ -128,19 +133,19 @@ def thin_centerlines(baseline, candidate, cfg, variant):
                     row = records.setdefault((seed, image_id), dict(
                         seed=seed, image_id=image_id, thin_pixels=int(thin.sum())))
                     row[tag + "_recall"] = float(pred[thin].mean())
-                    if variant == "B10":
+                    if extended:
                         thick = centerline & ~thin
                         if not thick.any():
                             raise ValueError(f"No wider centerline for image {image_id}")
                         row[tag + "_thick_recall"] = float(pred[thick].mean())
                         row[tag + "_fragments_per_1000"] = extra_fragments_per_1000(centerline, pred)
     rows = list(records.values())
-    with (candidate / "thin_centerlines.csv").open("w", newline="", encoding="utf-8-sig") as f:
+    with (output_dir / "thin_centerlines.csv").open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
     return {key: float(np.mean([r[key] for r in rows])) for key in rows[0]
-            if key.startswith(("b0_", variant.lower() + "_"))}
+            if key.startswith(tuple(tag + "_" for _, tag, _ in groups))}
 
 
 def main(baseline, candidate, plot=False, thin=False):

@@ -1,4 +1,4 @@
-"""Summarize a completed B0 through B10 run against frozen V1.0, without retuning."""
+"""Summarize a completed B0 through B11 run against frozen V1.0, without retuning."""
 import argparse
 import csv
 import json

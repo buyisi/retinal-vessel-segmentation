@@ -1,4 +1,4 @@
-"""Train B0 through B10 from scratch. Historical train.py stays separate."""
+"""Train B0 through B11 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -198,6 +198,7 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--multiscale", action="store_true", help="B10: three dilated branches on the first skip")
     group.add_argument("--attention", action="store_true", help="B9: additive spatial gates on all four U-Net skips")
+    group.add_argument("--geometry-high-res", action="store_true", help="B11: B2 paired geometry at B8 resolution")
     group.add_argument("--high-res", action="store_true", help="B8: 592 x 592 inputs with full-image BCE")
     group.add_argument("--delayed-cosine", action="store_true",
                        help="B7: hold 0.001 for 150 epochs, then cosine decay to 0.0001")
@@ -216,8 +217,11 @@ def main():
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
     experiment = "E05"
-    size = B8_SIZE if args.high_res else SIZE
-    if args.multiscale:
+    geometry = args.geometry or args.geometry_high_res
+    size = B8_SIZE if args.high_res or args.geometry_high_res else SIZE
+    if args.geometry_high_res:
+        experiment = "B11"
+    elif args.multiscale:
         experiment = "B10"
     elif args.attention:
         experiment = "B9"
@@ -247,7 +251,7 @@ def main():
         config["multiscale"] = True
     elif args.attention:
         config["attention"] = True
-    elif args.high_res:
+    elif args.high_res or args.geometry_high_res:
         config["model_size"] = size
     elif args.delayed_cosine:
         config["scheduler"] = B7_SCHEDULE
@@ -259,7 +263,7 @@ def main():
         config["loss"] = B4_LOSS
     if args.lighting:
         config["lighting"] = LIGHTING
-    if args.geometry:
+    if geometry:
         config["geometry"] = GEOMETRY
     (out / "protocol.json").write_text(json.dumps(config, indent=2), encoding="utf8")
     print(out, flush=True)
@@ -271,7 +275,7 @@ def main():
     results = []
     for seed in SEEDS:
         results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs,
-                             geometry=args.geometry, lighting=args.lighting,
+                             geometry=geometry, lighting=args.lighting,
                              bce_dice=args.bce_dice, tversky=args.tversky,
                              schedule=config.get("scheduler"), attention=args.attention,
                              multiscale=args.multiscale))

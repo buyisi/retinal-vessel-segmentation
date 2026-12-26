@@ -1,4 +1,4 @@
-"""Train B0 through B6 from scratch. Historical train.py stays separate."""
+"""Train B0 through B7 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -21,6 +21,8 @@ EPOCHS = 200
 BATCH = 4
 # Epoch 1 uses Adam's initial rate. The final epoch uses eta_min.
 B6_SCHEDULE = dict(name="CosineAnnealingLR", T_max=EPOCHS - 1, eta_min=1e-5, step="epoch")
+B7_SCHEDULE = dict(name="CosineAnnealingLR", hold_epochs=150, T_max=EPOCHS - 150,
+                   eta_min=1e-4, step="epoch")
 
 
 def training_mask(path, device):
@@ -116,7 +118,7 @@ def tversky_loss(logits, labels):
 
 
 def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
-          geometry=False, lighting=False, bce_dice=False, tversky=False, cosine=False):
+          geometry=False, lighting=False, bce_dice=False, tversky=False, schedule=None):
     out.mkdir()
     random.seed(seed)
     np.random.seed(seed)
@@ -126,9 +128,9 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
     model = make_model(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=5e-5)
     scheduler = None
-    if cosine:
+    if schedule:
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer, T_max=B6_SCHEDULE["T_max"], eta_min=B6_SCHEDULE["eta_min"])
+            optimizer, T_max=schedule["T_max"], eta_min=schedule["eta_min"])
     best = -1
     weights = out / "best.pth"
     with (out / "history.csv").open("w", newline="") as f:
@@ -136,7 +138,7 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
         columns = ["epoch", "train_tversky_loss" if tversky else "train_bce", "validation_macro_dice"]
         if bce_dice:
             columns.extend(["train_soft_dice_loss", "train_combined_loss"])
-        if cosine:
+        if schedule:
             columns.append("learning_rate")
         log.writerow(columns)
         for epoch in range(1, EPOCHS + 1):
@@ -171,9 +173,9 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
             score = validation(model, validation_set)
             if bce_dice:
                 log.writerow([epoch, total_bce / len(xs), score, total_dice / len(xs), total / len(xs)])
-            elif cosine:
+            elif schedule:
                 log.writerow([epoch, total / len(xs), score, optimizer.param_groups[0]["lr"]])
-                if epoch < EPOCHS:
+                if schedule.get("hold_epochs", 1) <= epoch < EPOCHS:
                     scheduler.step()
             else:
                 log.writerow([epoch, total / len(xs), score])
@@ -191,6 +193,8 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--delayed-cosine", action="store_true",
+                       help="B7: hold 0.001 for 150 epochs, then cosine decay to 0.0001")
     group.add_argument("--cosine", action="store_true", help="B6: cosine decay from 0.001 to 0.00001")
     group.add_argument("--tversky", action="store_true", help="B5: full-image Tversky, FP=0.6 FN=0.4")
     group.add_argument("--bce-dice", action="store_true", help="B4: equal BCE and soft Dice weights")
@@ -206,7 +210,9 @@ def main():
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
     experiment = "E05"
-    if args.cosine:
+    if args.delayed_cosine:
+        experiment = "B7"
+    elif args.cosine:
         experiment = "B6"
     elif args.tversky:
         experiment = "B5"
@@ -224,7 +230,9 @@ def main():
                   seeds=SEEDS, batch=BATCH, torch=torch.__version__, monai=monai.__version__,
                   device=str(device), loss="BCE FOV" if fov_only else "BCE full image", optimizer="Adam lr=0.001 wd=5e-5",
                   selection="earliest maximum validation macro Dice")
-    if args.cosine:
+    if args.delayed_cosine:
+        config["scheduler"] = B7_SCHEDULE
+    elif args.cosine:
         config["scheduler"] = B6_SCHEDULE
     elif args.tversky:
         config["loss"] = B5_LOSS
@@ -245,7 +253,8 @@ def main():
     for seed in SEEDS:
         results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs,
                              geometry=args.geometry, lighting=args.lighting,
-                             bce_dice=args.bce_dice, tversky=args.tversky, cosine=args.cosine))
+                             bce_dice=args.bce_dice, tversky=args.tversky,
+                             schedule=config.get("scheduler")))
         (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf8")
     scores = [r["macro_dice"] for r in results]
     print(out, np.mean(scores), np.std(scores, ddof=1))

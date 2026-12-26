@@ -1,4 +1,4 @@
-"""Paired B1 through B6 minus B0 analysis at the preselected operating point."""
+"""Paired B1 through B7 minus B0 analysis at the preselected operating point."""
 import argparse
 import csv
 import json
@@ -38,7 +38,7 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
     if chinese:
         plt.rcParams["font.family"] = "Microsoft YaHei"
     plt.rcParams["axes.unicode_minus"] = False
-    scheduled = variant == "B6"
+    scheduled = variant in ("B6", "B7")
     fig = plt.figure(figsize=(12, 9 if scheduled else 7), layout="constrained")
     grid = fig.add_gridspec(3 if scheduled else 2, len(cfg["seeds"]))
     if scheduled:
@@ -46,7 +46,7 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
         history = read_csv(candidate / str(cfg["seeds"][0]) / "history.csv")
         ax.axhline(0.001, ls="--", color="#425b93", label="B0")
         ax.plot([int(r["epoch"]) for r in history], [float(r["learning_rate"]) for r in history],
-                color="#008578", label="B6")
+                color="#008578", label=variant)
         ax.set(xlabel="Epoch", ylabel="Learning rate", xlim=(1, cfg["epochs"]))
         ax.legend(frameon=False)
     for col, seed in enumerate(cfg["seeds"]):
@@ -73,7 +73,7 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
     title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强", "B4": "BCE + Soft Dice", "B5": "Tversky (FP 0.6 / FN 0.4)",
-             "B6": "余弦退火学习率"}[variant] if chinese else variant
+             "B6": "余弦退火学习率", "B7": "延迟余弦退火学习率"}[variant] if chinese else variant
     fig.suptitle(f"{title} vs B0   /   Dice @ {cfg['threshold']:.2f}", fontsize=16)
     fig.savefig(candidate / "comparison.png", dpi=160)
     plt.close(fig)
@@ -100,16 +100,30 @@ def main(baseline, candidate, plot=False):
     elif other == dict(cfg, scheduler=dict(name="CosineAnnealingLR", T_max=cfg["epochs"] - 1,
                                           eta_min=1e-5, step="epoch")):
         variant = "B6"
-        epochs = np.arange(cfg["epochs"])
-        expected = 1e-5 + (0.001 - 1e-5) * (1 + np.cos(np.pi * epochs / (cfg["epochs"] - 1))) / 2
+    elif other == dict(cfg, scheduler=dict(name="CosineAnnealingLR", hold_epochs=150,
+                                          T_max=50, eta_min=1e-4, step="epoch")):
+        variant = "B7"
+    else:
+        raise ValueError("Expected B1 through B7 with all other settings matching B0")
+    if variant in ("B6", "B7"):
+        schedule = other["scheduler"]
+        epochs = np.arange(1, cfg["epochs"] + 1)
+        start = schedule.get("hold_epochs", 1)
+        progress = np.maximum(epochs - start, 0) / schedule["T_max"]
+        minimum = schedule["eta_min"]
+        expected = minimum + (0.001 - minimum) * (1 + np.cos(np.pi * progress)) / 2
         for seed in cfg["seeds"]:
             history = read_csv(candidate / str(seed) / "history.csv")
-            if ([int(r["epoch"]) for r in history] != list(epochs + 1) or
+            if ([int(r["epoch"]) for r in history] != list(epochs) or
                     not np.allclose([float(r["learning_rate"]) for r in history], expected,
                                     rtol=1e-9, atol=1e-12)):
                 raise ValueError(f"Unexpected learning rate schedule for seed {seed}")
-    else:
-        raise ValueError("Expected B1 through B6 with all other settings matching B0")
+            if variant == "B7":
+                original = read_csv(baseline / str(seed) / "history.csv")
+                keys = ("epoch", "train_bce", "validation_macro_dice")
+                if len(original) < start or any(
+                        row[k] != ref[k] for row, ref in zip(history[:start], original) for k in keys):
+                    raise ValueError(f"B7 differs from B0 during the fixed-rate phase for seed {seed}")
     tag_b = variant.lower()
     a, b = [per_image(d, cfg) for d in (baseline, candidate)]
     metrics = ("dice", "iou", "sensitivity", "precision", "specificity", "fp", "fn")

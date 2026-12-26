@@ -7,8 +7,8 @@ from io import BytesIO
 import os
 from pathlib import Path
 from socket import create_connection
-from tempfile import NamedTemporaryFile
-from time import perf_counter
+from uuid import uuid4
+from model_modes import MODES, latest_run, predict, compare_modes
 
 import streamlit as st
 from PIL import Image, ImageChops, ImageStat, UnidentifiedImageError
@@ -114,48 +114,8 @@ def find_exact_drive_image(upload_bytes):
 
 
 def run_local_segmentation(upload_bytes, filename, threshold):
-    """Run the existing local U-Net script and return its paths and runtime."""
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    matching_drive_path = find_exact_drive_image(upload_bytes)
-    temporary_path = None
-
-    try:
-        if matching_drive_path is not None:
-            input_path = matching_drive_path
-        else:
-            upload_dir = OUTPUT_DIR / "ui_uploads"
-            upload_dir.mkdir(parents=True, exist_ok=True)
-            suffix = Path(filename).suffix.lower()
-            if suffix not in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}:
-                suffix = ".tif"
-            with NamedTemporaryFile(
-                mode="wb",
-                prefix="upload_",
-                suffix=suffix,
-                dir=upload_dir,
-                delete=False,
-            ) as temporary_file:
-                temporary_file.write(upload_bytes)
-                temporary_path = Path(temporary_file.name)
-            input_path = temporary_path
-
-        output_path = OUTPUT_DIR / "ui_latest_prediction.png"
-        started_at = perf_counter()
-
-        # Import the model stack only when the user actually starts segmentation.
-        from predict_drive import segment_image
-
-        result = segment_image(
-            image_path=input_path,
-            output_path=output_path,
-            threshold=threshold,
-        )
-        result["elapsed_seconds"] = perf_counter() - started_at
-        result["matched_drive_file"] = matching_drive_path is not None
-        return result
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
+    return predict(upload_bytes, find_exact_drive_image(upload_bytes), mode, release, threshold,
+                   session_dir / mode)
 
 
 def persist_comparison_result(comparison, segmentation_result, label_name):
@@ -221,7 +181,7 @@ def make_comparison_context(comparison, segmentation_result, current_upload_hash
         return "预测图已改变，旧的金标对比结果已过期；请重新计算对比。"
 
     return (
-        f"图像：{comparison['input_filename']}；人工金标："
+        f"图像：{segmentation_result.get('mode', '原始')}模式，{comparison['input_filename']}；人工金标："
         f"{comparison['manual_label_filename']}；阈值："
         f"{comparison['threshold_used']:.2f}；只在 FOV 内统计："
         f"{'是' if comparison['fov_mask_applied'] else '否'}。"
@@ -271,6 +231,12 @@ manual_label_file = st.sidebar.file_uploader(
     help="黑色为背景、白色为血管；必须对应当前图片，保持相同尺寸、方向和裁剪范围。",
     key="manual_vessel_label_upload",
 )
+release = latest_run()
+session_dir = OUTPUT_DIR / "ui" / st.session_state.setdefault("session_id", uuid4().hex)
+mode = st.sidebar.radio("分割模式", MODES, horizontal=True)
+st.sidebar.caption({"原始": "历史 U-Net · 512 × 512", "快速": "B14 · 种子 123 · 592 × 592",
+                    "集成": "B14 · 三模型概率平均 · 592 × 592"}[mode])
+weights_ready = WEIGHTS_PATH.is_file() if mode == "原始" else release is not None
 st.sidebar.subheader("Agent 模型")
 agent_backend_label = st.sidebar.radio(
     "Agent 模型后端",
@@ -368,12 +334,21 @@ if manual_label_file is not None:
             manual_label_image = opened_label.convert("L")
     except (UnidentifiedImageError, OSError, ValueError) as error:
         manual_label_error = str(error)
+signature = (upload_hash, manual_label_hash, threshold, release)
+if st.session_state.get("compare_signature") != signature:
+    st.session_state.pop("mode_results", None)
+    st.session_state["compare_signature"] = signature
+if st.session_state.get("active_segment") != (upload_hash, mode, threshold, release):
+    for key in ("segment_result", "manual_comparison_result", "segment_error", "manual_comparison_error"):
+        st.session_state.pop(key, None)
+    st.session_state["active_segment"] = (upload_hash, mode, threshold, release)
+chat_history_key += f"_{mode}_{upload_hash}_{manual_label_hash}_{threshold}"
 can_segment = (
     uploaded_file is not None
     and image_error is None
     and image_check is not None
     and not image_check["blockers"]
-    and WEIGHTS_PATH.is_file()
+    and weights_ready
 )
 
 run_clicked = st.sidebar.button(
@@ -388,7 +363,7 @@ elif image_error is not None:
     st.sidebar.caption("当前文件无法读取，请换一张图片。")
 elif image_check is not None and image_check["blockers"]:
     st.sidebar.caption("基础检查未通过，暂不启动分割。")
-elif not WEIGHTS_PATH.is_file():
+elif not weights_ready:
     st.sidebar.caption("没有找到项目模型权重文件。")
 else:
     st.sidebar.caption("分割调用本机 U-Net，不会使用 API 额度。")
@@ -431,7 +406,7 @@ else:
         + ("已配置（隐藏）" if api_key_available else "未配置")
     )
 st.sidebar.caption(
-    f"本地 U-Net 权重：{'已找到' if WEIGHTS_PATH.is_file() else '未找到'}"
+    f"本地 U-Net 权重：{'已找到' if weights_ready else '未找到'}"
 )
 
 if uploaded_file is None:
@@ -443,11 +418,11 @@ else:
 
 status_a, status_b, status_c = st.columns(3)
 status_a.metric("图片检查", image_status)
-status_b.metric("本地模型", "U-Net")
+status_b.metric("分割模式", mode)
 status_c.metric("当前阈值", f"{threshold:.2f}")
 
-image_tab, chat_tab, result_tab, comparison_tab, evaluation_tab, log_tab = st.tabs(
-    ["图片预览", "Agent 对话", "分割结果", "金标对比", "模型评价", "运行记录"]
+image_tab, chat_tab, result_tab, comparison_tab, modes_tab, evaluation_tab, log_tab = st.tabs(
+    ["图片预览", "Agent 对话", "分割结果", "金标对比", "三模式对比", "模型评价", "运行记录"]
 )
 
 with image_tab:
@@ -490,6 +465,41 @@ with image_tab:
             "适用范围提醒：当前模型用 DRIVE 彩色眼底照片训练，输入会缩放到 512×512。"
             "这里的规则不能可靠确认图片里是否真的有眼底，也不能判断疾病。"
         )
+
+with modes_tab:
+    st.subheader("同图比较 · 原始 / 快速 / 集成")
+    st.caption(f"共用阈值 {threshold:.2f} · 快速使用 B14 种子 123 · 集成使用三个种子的平均概率")
+    st.caption("可选上传同尺寸、同方向的血管金标。B14 已用 DRIVE 21–40 号图训练，这些图只适合演示。")
+    ready = (can_segment and release is not None and WEIGHTS_PATH.is_file()
+             and not manual_label_error and (not manual_label_bytes or manual_label_size == image.size))
+    if not release or not WEIGHTS_PATH.is_file():
+        st.warning("对比需要原始权重和完整 B14 权重。")
+    elif not image:
+        st.info("请先在左侧上传眼底图。")
+    elif not ready:
+        st.warning("请检查图片和金标格式、尺寸。")
+    if st.button("运行三模式对比", disabled=not ready, type="primary"):
+        st.session_state.pop("mode_results", None)
+        try:
+            with st.spinner("正在本机运行并计时…"):
+                st.session_state["mode_results"] = compare_modes(
+                    image_bytes, manual_label_bytes, find_exact_drive_image(image_bytes),
+                    release, threshold, session_dir / "compare")
+        except Exception as exc:
+            st.error(f"对比失败，请检查权重和标注。{exc}")
+    if "mode_results" in st.session_state:
+        rows, pictures = st.session_state["mode_results"]
+        cols = st.columns(4)
+        cols[0].image(image, caption="原图", width="stretch")
+        for col, title, pic in zip(cols[1:], MODES, pictures):
+            col.image(pic, caption=title, width="stretch")
+        if manual_label_bytes:
+            st.caption("绿为重合，红为误检，蓝为漏检。金标骨架距背景 ≤2 像素归为细中心线，其余归为粗中心线。")
+        else:
+            st.info("白色表示预测血管。没有金标时只能比较输出和速度，不能判断准确率。")
+        st.dataframe(rows, hide_index=True, width="stretch")
+        st.caption("耗时为预热后 5 次前向推理中位数，不含读图与加载。上传图与本地 DRIVE 完全匹配时使用视野掩膜。")
+        st.info("可在 Agent 对话中输入「解释三模式对比」，对比数据以表格摘要提供，另含文件名等信息，不发送图像像素。")
 
 with chat_tab:
     st.subheader("Agent 对话")
@@ -571,6 +581,10 @@ with chat_tab:
                     manual_label_hash,
                 )
 
+                image_context += f" 当前分割模式为{mode}。"
+                if "mode_results" in st.session_state:
+                    image_context += (" 当前三模式对比（原始为历史模型，快速为种子123，集成为三模型概率平均，B14训练过DRIVE 21–40，单图不能证明泛化，"
+                                      "无金标不得推断准确率）" + json.dumps(st.session_state["mode_results"][0], ensure_ascii=False))
                 try:
                     with st.spinner(f"正在请求{backend_name}…"):
                         turn_result = run_chat_turn(
@@ -601,7 +615,7 @@ with chat_tab:
                             f" 阈值 {tool_result['threshold']:.2f}，"
                             f"预测血管像素比例 "
                             f"{tool_result['predicted_vessel_pixel_percent']:.2f}%，"
-                            f"耗时 {tool_result['elapsed_seconds']:.2f} 秒。"
+                            f"推理 {tool_result['elapsed_seconds']*1000:.1f} 毫秒。"
                             " 详细图片请打开“分割结果”页。"
                         )
                     st.markdown(answer)
@@ -904,7 +918,8 @@ with comparison_tab:
             "再重新计算金标对比。"
         )
 with evaluation_tab:
-    st.subheader("模型评价（验证集）")
+    st.subheader("原始模型评价（固定历史权重）")
+    st.caption("本页独立于侧栏分割模式。请在三模式对比页查看 B14 结果。")
     st.warning(
         "这里只评价 DRIVE 训练集留出的 10 张验证图，并且只统计 FOV 视野内像素。"
         "本机 test 目录没有人工血管标注，因此这里不是独立测试成绩，也不是临床合格判断。"

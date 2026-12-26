@@ -1,4 +1,4 @@
-"""Train B0, B1 or B2 from scratch. Historical train.py stays separate."""
+"""Train B0 through B3 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -54,6 +54,23 @@ def validation(model, validation_set):
 GEOMETRY = dict(horizontal_flip=0.5, degrees=15, padding="zeros")
 
 
+LIGHTING = dict(probability=0.5, brightness=[0.9, 1.1], contrast=[0.9, 1.1],
+                center="per-channel spatial mean", order="contrast then brightness")
+
+
+def augment_lighting(images, generator):
+    """Joint per-image gate, independent factors shared across RGB channels."""
+    draws = torch.rand((3, len(images), 1, 1, 1), generator=generator).to(images.device)
+    apply, brightness, contrast = draws.unbind()
+    b_min, b_max = LIGHTING["brightness"]
+    c_min, c_max = LIGHTING["contrast"]
+    brightness = b_min + brightness * (b_max - b_min)
+    contrast = c_min + contrast * (c_max - c_min)
+    center = images.mean(dim=(-2, -1), keepdim=True)
+    adjusted = ((images - center) * contrast + center) * brightness
+    return torch.where(apply < LIGHTING["probability"], adjusted.clamp(0, 1), images)
+
+
 def augment_geometry(images, labels, generator):
     """One shared sampling grid per image/label pair; no validation transforms."""
     n = len(images)
@@ -70,7 +87,7 @@ def augment_geometry(images, labels, generator):
             F.grid_sample(labels[:, None], grid, mode="nearest", **opts)[:, 0])
 
 
-def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False):
+def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, lighting=False):
     out.mkdir()
     random.seed(seed)
     np.random.seed(seed)
@@ -92,6 +109,8 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False):
                 images, labels = xs[idx], ys[idx]
                 if geometry:
                     images, labels = augment_geometry(images, labels, augmentation_rng)
+                elif lighting:
+                    images = augment_lighting(images, augmentation_rng)
                 logits = model(images).squeeze(1)
                 bce = torch.nn.functional.binary_cross_entropy_with_logits
                 if fovs is None:
@@ -119,6 +138,7 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False):
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--lighting", action="store_true", help="B3: random brightness and contrast")
     group.add_argument("--geometry", action="store_true", help="B2: paired horizontal flips and rotations")
     group.add_argument("--fov-only", action="store_true", help="B1: restrict BCE to the DRIVE field of view")
     args = parser.parse_args()
@@ -129,13 +149,21 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
-    experiment = "B2" if args.geometry else ("B1" if fov_only else "E05")
+    experiment = "E05"
+    if args.lighting:
+        experiment = "B3"
+    elif args.geometry:
+        experiment = "B2"
+    elif fov_only:
+        experiment = "B1"
     out = ROOT / "outputs" / experiment / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
     config = dict(training=TRAIN, validation=VALID, threshold=THRESHOLD, epochs=EPOCHS,
                   seeds=SEEDS, batch=BATCH, torch=torch.__version__, monai=monai.__version__,
                   device=str(device), loss="BCE FOV" if fov_only else "BCE full image", optimizer="Adam lr=0.001 wd=5e-5",
                   selection="earliest maximum validation macro Dice")
+    if args.lighting:
+        config["lighting"] = LIGHTING
     if args.geometry:
         config["geometry"] = GEOMETRY
     (out / "protocol.json").write_text(json.dumps(config, indent=2), encoding="utf8")
@@ -147,7 +175,7 @@ def main():
     validation_set = list(samples(VALID, device, False))
     results = []
     for seed in SEEDS:
-        results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs, args.geometry))
+        results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs, args.geometry, args.lighting))
         (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf8")
     scores = [r["macro_dice"] for r in results]
     print(out, np.mean(scores), np.std(scores, ddof=1))

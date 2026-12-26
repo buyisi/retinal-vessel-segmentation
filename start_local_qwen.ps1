@@ -14,4 +14,4 @@ if (-not (Test-Path -LiteralPath $modelPath)) {
 Write-Host '正在启动本地 Qwen3 1.7B。服务地址：http://127.0.0.1:8081' -ForegroundColor Cyan
 Write-Host '本步骤使用 CPU。要停止服务，请在此窗口按 Ctrl+C。' -ForegroundColor DarkGray
 
-& $serverPath --model $modelPath --host 127.0.0.1 --port 8081 --ctx-size 2048 --n-gpu-layers 0
+& $serverPath --model $modelPath --host 127.0.0.1 --port 8081 --ctx-size 4096 --parallel 1 --reasoning off --n-gpu-layers 0

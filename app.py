@@ -198,10 +198,27 @@ def make_comparison_context(comparison, segmentation_result, current_upload_hash
         "这些是统计差异，不包含图像像素；原因只能作为待核查假设。"
     )
 
+def show_evidence(entry):
+    if "retrieval" not in entry:
+        return
+    search = entry["retrieval"]
+    method = search["method"]
+    if method == "cached":
+        method = "混合检索与重排" if search["cache"] != "关闭" else "项目资料"
+    st.caption(f"{entry['route']} · {method} · 检索 {search['ms']:.1f} ms · 缓存{search['cache']}")
+    if entry.get("sources"):
+        with st.expander(f"核对原文与出处（{len(entry['sources'])} 段）"):
+            for n, doc in enumerate(entry["sources"], 1):
+                st.markdown(f"**[{n}] {doc['title']}**")
+                st.caption(doc["id"] + " · " + doc["source"])
+                st.text(doc["text"])
+
+
 def render_chat_entry(entry):
     """Render one saved text-only chat item."""
     with st.chat_message(entry["role"]):
         st.markdown(entry["content"])
+        show_evidence(entry)
         if entry.get("model_used"):
             st.caption(f"对话模型：{entry['model_used']}")
         if entry.get("tool_summary"):
@@ -503,7 +520,24 @@ with modes_tab:
 
 with chat_tab:
     st.subheader("Agent 对话")
-    if using_local_qwen:
+    use_rag = st.radio(
+        "选择问答方式", ("图片与工具", "项目知识库（RAG）"), horizontal=True,
+        key="chat_mode", label_visibility="collapsed",
+    ) == "项目知识库（RAG）"
+    if use_rag:
+        chat_history_key = "rag_history_" + agent_provider
+        st.caption("查询 B0–B15 的实验记录与分割概念。每次只查当前问题，请写明实验编号。"
+                   "第一条问题会加载本地检索模型。这里不会读取图片或执行分割。")
+        st.info("试着问「B11 单次验证和五折验证的 Dice 分别是多少」或「B14 能报告独立测试 Dice 吗」")
+        use_llm = st.checkbox(
+            f"用{backend_name}整理资料", value=using_local_qwen and backend_ready,
+            disabled=not backend_ready, key="rag_generate_" + agent_provider,
+        )
+        if not backend_ready:
+            st.caption("当前对话后端未就绪，仍可本地检索并核对原文。")
+        elif not using_local_qwen:
+            st.caption("勾选后，需生成回答时会向智桥发送本次问题和最多三段项目原文，消耗 API 额度。")
+    elif using_local_qwen:
         st.caption(
             "文字问题由本地 Qwen 处理；分割仍由本机 U-Net 处理。"
             "本地模式不会把对话发给智桥。"
@@ -521,7 +555,11 @@ with chat_tab:
     for chat_entry in chat_history:
         render_chat_entry(chat_entry)
 
-    prompt = st.chat_input("问项目问题，或要求分割当前选中的图片")
+    prompt = st.chat_input(
+        "输入实验编号或分割概念，例如 B2 怎么做数据增强" if use_rag
+        else "问项目问题，或要求分割当前选中的图片",
+        max_chars=400 if use_rag else None,
+    )
     if prompt:
         history_for_request = list(chat_history)
         user_entry = {"role": "user", "content": prompt}
@@ -530,7 +568,29 @@ with chat_tab:
 
         assistant_entry = {"role": "assistant", "content": ""}
         with st.chat_message("assistant"):
-            if not backend_ready:
+            if use_rag:
+                try:
+                    from rag_chat import answer_question
+                    settings = None
+                    if use_llm and backend_ready:
+                        settings = dict(provider=agent_provider, model=model_id,
+                                        api_key=api_key, base_url=base_url)
+                    with st.spinner("正在检索并核对实验资料…"):
+                        result = answer_question(prompt, settings=settings)
+                    assistant_entry.update(result)
+                    answer = result["content"]
+                    st.markdown(answer)
+                    show_evidence(assistant_entry)
+                    if result["route"] == "模型回答":
+                        assistant_entry["model_used"] = model_id
+                        st.caption(f"对话模型：{model_id}")
+                except ImportError:
+                    answer = "请先在项目虚拟环境中安装 requirements-rag.txt 中的检索依赖。"
+                    st.error(answer)
+                except (OSError, ValueError, RuntimeError) as error:
+                    answer = f"知识库暂不可用（{type(error).__name__}）。请核对知识库文件和本地检索模型。"
+                    st.error(answer)
+            elif not backend_ready:
                 if using_local_qwen:
                     answer = (
                         "本地 Qwen 服务没有启动。请先在项目目录运行 "

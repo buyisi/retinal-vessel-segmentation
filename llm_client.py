@@ -51,6 +51,8 @@ def chat_completion(
     api_key=None,
     base_url=None,
     provider="zhiqiao",
+    temperature=None,
+    max_tokens=None,
 ):
     """Call one chat-completions request through ZhiBridge or local Qwen."""
     selected_key, selected_base_url, selected_model = get_api_settings(
@@ -65,6 +67,10 @@ def chat_completion(
         "messages": messages,
         "stream": False,
     }
+    if temperature is not None:
+        request_body["temperature"] = temperature
+    if max_tokens is not None:
+        request_body["max_tokens"] = max_tokens
     if tools:
         request_body["tools"] = tools
         request_body["tool_choice"] = "auto"

@@ -27,6 +27,20 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
+def score_map(prob, y, valid):
+    pred = binary(prob)
+    counts = _counts(pred, y, valid)
+    center = skeletonize(y) & valid
+    thin = center & (distance_transform_edt(y) <= 2)
+    thick = center & ~thin
+    if not thin.any() or not thick.any():
+        raise ValueError("Missing centerline class")
+    return dict(**counts, **_metrics_from_counts(counts),
+                ap=float(average_precision_score(y[valid], prob[valid])),
+                thin_recall=float(pred[thin].mean()), thick_recall=float(pred[thick].mean()),
+                fragments_per_1000=extra_fragments_per_1000(center, pred))
+
+
 @torch.inference_mode()
 def evaluate(run, cfg):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -44,19 +58,8 @@ def evaluate(run, cfg):
         held = fold["held"]
         for i, (x, y, valid) in zip(held, samples(held, device, False, size=size), strict=True):
             prob = restore(model(x).sigmoid()[0, 0].cpu().numpy(), y.shape[::-1])
-            pred = binary(prob)
-            counts = _counts(pred, y, valid)
-            center = skeletonize(y) & valid
-            thin = center & (distance_transform_edt(y) <= 2)
-            thick = center & ~thin
-            if not thin.any() or not thick.any():
-                raise ValueError(f"Missing centerline class on image {i}")
             rows.append(dict(fold=n, seed=seed, model=tag, image_id=i, threshold=THRESHOLD,
-                             **counts, **_metrics_from_counts(counts),
-                             ap=float(average_precision_score(y[valid], prob[valid])),
-                             thin_recall=float(pred[thin].mean()), thick_recall=float(pred[thick].mean()),
-                             fragments_per_1000=extra_fragments_per_1000(center, pred),
-                             weights_sha256=digest))
+                             **score_map(prob, y, valid), weights_sha256=digest))
     return rows
 
 
@@ -95,12 +98,12 @@ def summarize(rows, cfg):
     return summary, images, folds, seeds, by_run
 
 
-def plot_results(run, folds, images):
+def plot_results(run, folds, images, *, tags=("B2", "B11"), experiment="B12"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, (ax, bx) = plt.subplots(2, 1, figsize=(12, 7), layout="constrained")
-    for tag, color, offset in [("B2", "#385990", -0.18), ("B11", "#007d6e", 0.18)]:
+    for tag, color, offset in [(tags[0], "#385990", -0.18), (tags[1], "#007d6e", 0.18)]:
         values = [r[tag + "_dice"] for r in folds]
         bars = ax.bar(np.arange(1, 6) + offset, values, width=0.35, color=color, label=tag)
         ax.bar_label(bars, fmt="%.4f", padding=3)
@@ -113,12 +116,12 @@ def plot_results(run, folds, images):
     bx.axhline(0, color="#324253", lw=1)
     bx.margins(y=0.22)
     bx.set(xlabel="DRIVE image ID", ylabel="Dice difference (percentage points)",
-           title="B11 minus B2 on each held-out image, averaged across 3 seeds")
+           title=f"{tags[1]} minus {tags[0]} on each held-out image")
     for axis in (ax, bx):
         axis.spines[["top", "right"]].set_visible(False)
         axis.set_axisbelow(True)
         axis.grid(axis="y", alpha=0.18)
-    fig.suptitle("B12   /   Five-fold cross-validation   /   Dice @ 0.35", fontsize=16)
+    fig.suptitle(f"{experiment}   /   Five-fold cross-validation   /   Dice @ 0.35", fontsize=16)
     fig.savefig(run / "comparison.png", dpi=160)
     plt.close(fig)
 

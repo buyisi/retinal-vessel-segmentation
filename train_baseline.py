@@ -122,7 +122,7 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
           geometry=False, lighting=False, bce_dice=False, tversky=False, schedule=None,
           attention=False, multiscale=False, final_only=False):
     if final_only and (validation_set is not None or bce_dice or tversky or schedule):
-        raise ValueError("Fixed-epoch B12 training requires BCE and no validation data")
+        raise ValueError("Fixed-epoch training requires BCE and no validation data")
     out.mkdir(exist_ok=final_only)
     random.seed(seed)
     np.random.seed(seed)

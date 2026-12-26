@@ -60,28 +60,28 @@ $env:RETINA_EPOCHS = "100"
 分割图和概率图默认保存在 `outputs/`。当前本机环境使用 Python 3.11.4、PyTorch 2.7.1+cu118、TorchVision 0.22.1+cu118 和 MONAI 1.5.1。项目 `.venv` 复用了本机 CUDA 版 PyTorch。
 
 
-### Agent：云端智桥 DeepSeek 与本地 Qwen 两种模式
+### Agent：云端云端 DeepSeek DeepSeek 与本地 Qwen 两种模式
 
 Agent 可以选择调用本机的 segment_image 函数；U-Net 在本机读取 DRIVE 图片并写出分割图。图片本身不会发送给模型服务，只发送文字请求和简短的运行结果。
 
-#### 模式一：智桥 DeepSeek（默认）
+#### 模式一：云端 DeepSeek DeepSeek（默认）
 
-默认 Base URL 是 https://zhiqiao.ai/v1，默认模型 ID 是 deepseek-v4.1-flash。若智桥控制台显示不同的接口地址，请设置 ZHIQIAO_BASE_URL。
+默认 Base URL 是 https://zhiqiao.ai/v1，默认模型 ID 是 deepseek-v4.1-flash。若云端 DeepSeek控制台显示不同的接口地址，请设置 ZHIQIAO_BASE_URL。
 
 确认依赖：
     .\.venv\Scripts\python.exe -m pip install -r .\requirements-agent.txt
 
 在同一个 PowerShell 窗口安全输入 API key。不要把 key 放进代码、GitHub 或聊天：
-    $secureKey = Read-Host "输入智桥 API key（输入时不会显示）" -AsSecureString
+    $secureKey = Read-Host "输入云端 DeepSeek API key（输入时不会显示）" -AsSecureString
     $env:ZHIQIAO_API_KEY = [System.Net.NetworkCredential]::new("", $secureKey).Password
     Remove-Variable secureKey
 
 启动 Agent：
     .\.venv\Scripts\python.exe .\agent.py .\data\DRIVE\test\images\01_test.tif
 
-默认使用 deepseek-v4.1-flash，也可以设置 ZHIQIAO_MODEL。一次最多执行一次分割工具，输出写入 outputs/。API 请求会产生智桥账户用量；Agent 仅作学习演示，不提供临床诊断。
+默认使用 deepseek-v4.1-flash，也可以设置 ZHIQIAO_MODEL。一次最多执行一次分割工具，输出写入 outputs/。API 请求会产生云端 DeepSeek账户用量；Agent 仅作学习演示，不提供临床诊断。
 
-#### 模式二：本地 Qwen3 1.7B（无需智桥 API key）
+#### 模式二：本地 Qwen3 1.7B（无需云端 DeepSeek API key）
 
 项目提供 `start_local_qwen.ps1`，通过 llama.cpp 在本机启动 Qwen3 1.7B 的 OpenAI 兼容服务。模型文件和运行器放在 `models/` 下，已被 `.gitignore` 排除，不会上传到 GitHub。
 
@@ -98,7 +98,7 @@ Agent 可以选择调用本机的 segment_image 函数；U-Net 在本机读取 D
     $env:ZHIQIAO_MODEL = "qwen3-1.7b"
     .\.venv\Scripts\python.exe .\agent.py .\data\DRIVE\test\images\01_test.tif
 
-本地模式不消耗智桥 API 额度，也不需要联网调用模型；分割仍由本机 U-Net 完成。Qwen3 1.7B 能力有限，工具调用和回答质量可能不如云端大模型，适合本地学习与离线演示。
+本地模式不消耗云端 DeepSeek API 额度，也不需要联网调用模型；分割仍由本机 U-Net 完成。Qwen3 1.7B 能力有限，工具调用和回答质量可能不如云端大模型，适合本地学习与离线演示。
 
 
 
@@ -110,7 +110,7 @@ Agent 可以选择调用本机的 segment_image 函数；U-Net 在本机读取 D
 启动本机页面：
     .\.venv\Scripts\python.exe -m streamlit run .\app.py
 
-界面支持图片上传、基础输入检查、本机 U-Net 分割和 Agent 对话。图片像素不会发送给智桥；Agent 收到的是基础检查信息与分割结果摘要。普通聊天会使用智桥 API 额度；如果 Agent 调用本地分割，通常会再请求 API 总结结果。本地分割本身不消耗 API 额度。
+界面支持图片上传、基础输入检查、本机 U-Net 分割和 Agent 对话。图片像素不会发送给云端 DeepSeek；Agent 收到的是基础检查信息与分割结果摘要。普通聊天会使用云端 DeepSeek API 额度；如果 Agent 调用本地分割，通常会再请求 API 总结结果。本地分割本身不消耗 API 额度。
 
 ### 多指标模型评价
 
@@ -135,6 +135,6 @@ Agent 可以选择调用本机的 segment_image 函数；U-Net 在本机读取 D
 
 在页面左侧上传同一张原图和人工血管金标，先运行 U-Net，再到“金标对比”页点击“计算 Dice 并生成差异图”。原图、AI 二值预测、人工二值标注和差异叠加会同屏显示：绿色是 TP，红色是 FP/误检，蓝色是 FN/漏检。程序要求金标与原图尺寸完全一致，不会静默缩放或裁剪；还需要人工确认来源、方向和裁剪范围相同。若预测有对应 DRIVE FOV 遮罩，指标只在视野内计算。
 
-页面计算 TP、FP、FN、TN、Dice、IoU、敏感度、精确率和特异度。点击“让 Agent 解释这组差异”会把这些数字和阈值发给智桥 API；图像、预测图和金标像素不会发送。Agent 会解释可能的误检/漏检原因，并把解释加入对话记录。该按钮会消耗 API 额度。
+页面计算 TP、FP、FN、TN、Dice、IoU、敏感度、精确率和特异度。点击“让 Agent 解释这组差异”会把这些数字和阈值发给云端 DeepSeek API；图像、预测图和金标像素不会发送。Agent 会解释可能的误检/漏检原因，并把解释加入对话记录。该按钮会消耗 API 额度。
 
 最近一次对比文件写入 `outputs/comparison/`。本地演示可以用验证集配对文件：`data/DRIVE/training/images/31_training.tif` 与 `data/DRIVE/training/1st_manual/31_manual1.gif`。只可在确认原图与金标编号匹配时使用。

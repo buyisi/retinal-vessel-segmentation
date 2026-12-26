@@ -40,7 +40,27 @@ class AttentionSkip(nn.Module):
         return torch.cat((attention * x, context), dim=1)
 
 
-def make_model(device, *, attention=False):
+class MultiScaleSkip(nn.Module):
+    """Fuse local and wider context on the highest-resolution skip only."""
+
+    def __init__(self, submodule):
+        super().__init__()
+        self.submodule = submodule
+        self.branches = nn.ModuleList(
+            nn.Conv2d(16, 8, kernel_size=3, dilation=d, padding=d) for d in (1, 2, 3))
+        self.fuse = nn.Conv2d(24, 16, kernel_size=1, bias=False)
+        # At initialization the residual is zero, reproducing B0 exactly.
+        nn.init.zeros_(self.fuse.weight)
+
+    def forward(self, x):
+        context = self.submodule(x)
+        scales = torch.cat([torch.relu(branch(x)) for branch in self.branches], dim=1)
+        return torch.cat((x + self.fuse(scales), context), dim=1)
+
+
+def make_model(device, *, attention=False, multiscale=False):
+    if attention and multiscale:
+        raise ValueError("B9 and B10 are separate experiments")
     model = UNet(
         spatial_dims=2,
         in_channels=3,
@@ -56,6 +76,8 @@ def make_model(device, *, attention=False):
             child = block[1].submodule
             block[1] = AttentionSkip(child, width, deeper)
             block = child
+    if multiscale:
+        model.model[1] = MultiScaleSkip(model.model[1].submodule)
     return model.to(device)
 
 
@@ -179,7 +201,7 @@ def _write_error_overlay(base_image, target, valid, probability, threshold, outp
     Image.fromarray(np.clip(overlay, 0, 255).astype(np.uint8)).save(output_path)
 
 
-def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE, attention=False):
+def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE, attention=False, multiscale=False):
     """Evaluate all thresholds and write per-image, aggregate, and visual reports."""
     weights_path = Path(weights_path) if weights_path else (
         PROJECT_ROOT / "best_metric_model_segmentation2d_dict.pth"
@@ -198,7 +220,7 @@ def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE,
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     load_started = perf_counter()
-    model = make_model(device, attention=attention)
+    model = make_model(device, attention=attention, multiscale=multiscale)
     state = torch.load(weights_path, map_location=device, weights_only=True)
     model.load_state_dict(state)
     model.eval()
@@ -332,6 +354,7 @@ def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE,
         "validation_image_ids": [pair[0] for pair in validation_pairs],
         "model_size": list(model_size),
         "attention": attention,
+        "multiscale": multiscale,
         "parameters": sum(p.numel() for p in model.parameters()),
         "device": str(device),
         "weights_file": weights_path.name,
@@ -383,10 +406,13 @@ def main():
         type=Path,
         default=OUTPUT_ROOT,
     )
-    parser.add_argument("--attention", action="store_true", help="Evaluate B9 attention weights")
+    architecture = parser.add_mutually_exclusive_group()
+    architecture.add_argument("--multiscale", action="store_true", help="Evaluate B10 multiscale weights")
+    architecture.add_argument("--attention", action="store_true", help="Evaluate B9 attention weights")
     args = parser.parse_args()
 
-    report = evaluate_model(weights_path=args.weights, output_dir=args.output_dir, attention=args.attention)
+    report = evaluate_model(weights_path=args.weights, output_dir=args.output_dir,
+                            attention=args.attention, multiscale=args.multiscale)
     print("Evaluation split: 10-image DRIVE training validation set (FOV only)")
     print(f"Device: {report['device']}")
     print(f"Fixed comparison threshold: {report['fixed_threshold']:.2f}")

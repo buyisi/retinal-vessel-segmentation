@@ -1,4 +1,4 @@
-"""Paired B1 through B9 minus B0 analysis at the preselected operating point."""
+"""Paired B1 through B10 minus B0 analysis at the preselected operating point."""
 import argparse
 import csv
 import json
@@ -74,10 +74,21 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
         ax.spines[["top", "right"]].set_visible(False)
     title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强", "B4": "BCE + Soft Dice", "B5": "Tversky (FP 0.6 / FN 0.4)",
              "B6": "余弦退火学习率", "B7": "延迟余弦退火学习率", "B8": "输入分辨率 592 × 592",
-             "B9": "注意力门 U-Net"}[variant] if chinese else variant
+             "B9": "注意力门 U-Net", "B10": "多尺度特征融合"}[variant] if chinese else variant
     fig.suptitle(f"{title} vs B0   /   Dice @ {cfg['threshold']:.2f}", fontsize=16)
     fig.savefig(candidate / "comparison.png", dpi=160)
     plt.close(fig)
+
+
+def extra_fragments_per_1000(centerline, prediction):
+    """Extra pieces of coverage per 1000 reference points, ignoring fully missed components."""
+    from scipy.ndimage import label
+    neighbors = np.ones((3, 3), dtype=bool)
+    reference, _ = label(centerline, structure=neighbors)
+    covered = centerline & prediction
+    _, pieces = label(covered, structure=neighbors)
+    touched = np.unique(reference[covered]).size
+    return 1000.0 * (pieces - touched) / centerline.sum()
 
 
 def thin_centerlines(baseline, candidate, cfg, variant):
@@ -96,13 +107,14 @@ def thin_centerlines(baseline, candidate, cfg, variant):
     records = {}
     with torch.inference_mode():
         for run, tag, side in [(baseline, "b0", 512), (candidate, variant.lower(), candidate_side)]:
-            model = make_model(device, attention=tag == "b9").eval()
+            model = make_model(device, attention=tag == "b9", multiscale=tag == "b10").eval()
             data = []
             for image_id, (x, y, valid) in zip(VALID, samples(VALID, device, False, size=(side, side))):
-                thin = skeletonize(y) & valid & (distance_transform_edt(y) <= 2)
+                centerline = skeletonize(y) & valid
+                thin = centerline & (distance_transform_edt(y) <= 2)
                 if not thin.any():
                     raise ValueError(f"No thin centerline for image {image_id}")
-                data.append((image_id, x, thin))
+                data.append((image_id, x, centerline, thin))
             for seed in cfg["seeds"]:
                 folder = run / str(seed)
                 report = json.loads((folder / "evaluation_report.json").read_text(encoding="utf8"))
@@ -110,24 +122,32 @@ def thin_centerlines(baseline, candidate, cfg, variant):
                 if _sha256_file(weights) != report["weights_sha256"]:
                     raise ValueError(f"Weight mismatch in {folder}")
                 model.load_state_dict(torch.load(weights, map_location=device, weights_only=True))
-                for image_id, x, thin in data:
+                for image_id, x, centerline, thin in data:
                     prob = model(x).sigmoid()[0, 0].cpu().numpy()
                     pred = binary(restore(prob, thin.shape[::-1]))
                     row = records.setdefault((seed, image_id), dict(
                         seed=seed, image_id=image_id, thin_pixels=int(thin.sum())))
                     row[tag + "_recall"] = float(pred[thin].mean())
+                    if variant == "B10":
+                        thick = centerline & ~thin
+                        if not thick.any():
+                            raise ValueError(f"No wider centerline for image {image_id}")
+                        row[tag + "_thick_recall"] = float(pred[thick].mean())
+                        row[tag + "_fragments_per_1000"] = extra_fragments_per_1000(centerline, pred)
     rows = list(records.values())
     with (candidate / "thin_centerlines.csv").open("w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
-    return {key: float(np.mean([r[key] for r in rows])) for key in ("b0_recall", variant.lower() + "_recall")}
+    return {key: float(np.mean([r[key] for r in rows])) for key in rows[0]
+            if key.startswith(("b0_", variant.lower() + "_"))}
 
 
 def main(baseline, candidate, plot=False, thin=False):
     cfg, other = [json.loads((d / "protocol.json").read_text()) for d in (baseline, candidate)]
     if (cfg.get("loss") != "BCE full image" or "geometry" in cfg or "lighting" in cfg
-            or "scheduler" in cfg or cfg.get("attention") or cfg.get("model_size", [512, 512]) != [512, 512]):
+            or "scheduler" in cfg or cfg.get("attention") or cfg.get("multiscale")
+            or cfg.get("model_size", [512, 512]) != [512, 512]):
         raise ValueError("Expected B0 as the first run")
     if other == dict(cfg, loss="BCE FOV"):
         variant = "B1"
@@ -153,14 +173,17 @@ def main(baseline, candidate, plot=False, thin=False):
         variant = "B8"
     elif other == dict(cfg, attention=True):
         variant = "B9"
+    elif other == dict(cfg, multiscale=True):
+        variant = "B10"
     else:
-        raise ValueError("Expected B1 through B9 with all other settings matching B0")
-    if variant in ("B8", "B9"):
+        raise ValueError("Expected B1 through B10 with all other settings matching B0")
+    if variant in ("B8", "B9", "B10"):
         for run, protocol in ((baseline, cfg), (candidate, other)):
             for seed in cfg["seeds"]:
                 report = json.loads((run / str(seed) / "evaluation_report.json").read_text(encoding="utf8"))
                 if (report["model_size"] != protocol.get("model_size", [512, 512])
                         or report.get("attention", False) != protocol.get("attention", False)
+                        or report.get("multiscale", False) != protocol.get("multiscale", False)
                         or report["fixed_threshold"] != cfg["threshold"]):
                     raise ValueError(f"Evaluation protocol mismatch in {run} for seed {seed}")
     if variant in ("B6", "B7"):
@@ -213,8 +236,8 @@ def main(baseline, candidate, plot=False, thin=False):
             result[f"{tag}_{m}"] = float(np.mean([float(r[m]) for r in data.values()]))
         result["delta_" + m] = result[tag_b + "_" + m] - result["b0_" + m]
     if thin:
-        if variant not in ("B8", "B9"):
-            raise ValueError("--thin is specific to B8 and B9")
+        if variant not in ("B8", "B9", "B10"):
+            raise ValueError("--thin is specific to B8 through B10")
         result["thin_centerlines"] = thin_centerlines(baseline, candidate, cfg, variant)
     output = json.dumps(result, indent=2)
     (candidate / "paired.json").write_text(output, encoding="utf8")
@@ -228,6 +251,6 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--plot", action="store_true")
-    parser.add_argument("--thin", action="store_true", help="B8/B9: measure thin centerline recall")
+    parser.add_argument("--thin", action="store_true", help="B8/B9/B10: measure thin centerline recall")
     args = parser.parse_args()
     main(args.baseline, args.candidate, args.plot, args.thin)

@@ -1,4 +1,4 @@
-"""Summarize a completed B0 through B9 run against frozen V1.0, without retuning."""
+"""Summarize a completed B0 through B10 run against frozen V1.0, without retuning."""
 import argparse
 import csv
 import json
@@ -42,9 +42,11 @@ def main(run):
         if metadata["weights_sha256"] != _sha256_file(weights) or metadata["fixed_threshold"] != THRESHOLD:
             raise ValueError(f"Report mismatch: {name}")
         attention = name != "V1.0" and cfg.get("attention", False)
-        if metadata.get("attention", False) != attention:
+        multiscale = name != "V1.0" and cfg.get("multiscale", False)
+        if (metadata.get("attention", False) != attention
+                or metadata.get("multiscale", False) != multiscale):
             raise ValueError(f"Architecture mismatch: {name}")
-        model = make_model(device, attention=attention)
+        model = make_model(device, attention=attention, multiscale=multiscale)
         model.load_state_dict(torch.load(weights, map_location=device, weights_only=True))
         model.eval()
         size = SIZE if name == "V1.0" else tuple(cfg.get("model_size", SIZE))

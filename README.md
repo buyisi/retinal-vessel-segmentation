@@ -60,11 +60,13 @@ $env:RETINA_EPOCHS = "100"
 分割图和概率图默认保存在 `outputs/`。当前本机环境使用 Python 3.11.4、PyTorch 2.7.1+cu118、TorchVision 0.22.1+cu118 和 MONAI 1.5.1。项目 `.venv` 复用了本机 CUDA 版 PyTorch。
 
 
-### 基础 Agent：智桥 DeepSeek 调用本地分割函数
+### Agent：云端智桥 DeepSeek 与本地 Qwen 两种模式
 
-Agent 使用智桥 OpenAI 兼容聊天接口。模型可以选择调用本机的 segment_image 函数；U-Net 在本机读取 DRIVE 图片并写出分割图。图片本身不会发给智桥，API 只收到文字请求和简短的运行结果。
+Agent 可以选择调用本机的 segment_image 函数；U-Net 在本机读取 DRIVE 图片并写出分割图。图片本身不会发送给模型服务，只发送文字请求和简短的运行结果。
 
-本项目的默认 Base URL 是 https://zhiqiao.ai/v1，默认模型 ID 是 deepseek-v4.1-flash。若智桥控制台显示不同的接口地址，请设置 ZHIQIAO_BASE_URL。
+#### 模式一：智桥 DeepSeek（默认）
+
+默认 Base URL 是 https://zhiqiao.ai/v1，默认模型 ID 是 deepseek-v4.1-flash。若智桥控制台显示不同的接口地址，请设置 ZHIQIAO_BASE_URL。
 
 确认依赖：
     .\.venv\Scripts\python.exe -m pip install -r .\requirements-agent.txt
@@ -77,7 +79,26 @@ Agent 使用智桥 OpenAI 兼容聊天接口。模型可以选择调用本机的
 启动 Agent：
     .\.venv\Scripts\python.exe .\agent.py .\data\DRIVE\test\images\01_test.tif
 
-Agent 默认使用 deepseek-v4.1-flash，也可以设置 ZHIQIAO_MODEL。一次最多执行一次分割工具，输出写入 outputs/。API 请求会产生智桥账户用量；Agent 仅作学习演示，不提供临床诊断。
+默认使用 deepseek-v4.1-flash，也可以设置 ZHIQIAO_MODEL。一次最多执行一次分割工具，输出写入 outputs/。API 请求会产生智桥账户用量；Agent 仅作学习演示，不提供临床诊断。
+
+#### 模式二：本地 Qwen3 1.7B（无需智桥 API key）
+
+项目提供 `start_local_qwen.ps1`，通过 llama.cpp 在本机启动 Qwen3 1.7B 的 OpenAI 兼容服务。模型文件和运行器放在 `models/` 下，已被 `.gitignore` 排除，不会上传到 GitHub。
+
+准备本地文件：
+- `models/llama.cpp/llama-server.exe`：llama.cpp 运行器；
+- `models/qwen3/Qwen3-1.7B-Q4_K_M.gguf`：Qwen3 1.7B 量化模型。
+
+在项目主目录启动本地模型服务：
+    .\start_local_qwen.ps1
+
+脚本会在 `http://127.0.0.1:8081` 启动服务，使用 CPU 推理，上下文长度为 2048。保持该窗口运行，在另一个 PowerShell 窗口设置本地接口并启动 Agent：
+    $env:ZHIQIAO_BASE_URL = "http://127.0.0.1:8081/v1"
+    $env:ZHIQIAO_API_KEY = "local-no-key"
+    $env:ZHIQIAO_MODEL = "qwen3-1.7b"
+    .\.venv\Scripts\python.exe .\agent.py .\data\DRIVE\test\images\01_test.tif
+
+本地模式不消耗智桥 API 额度，也不需要联网调用模型；分割仍由本机 U-Net 完成。Qwen3 1.7B 能力有限，工具调用和回答质量可能不如云端大模型，适合本地学习与离线演示。
 
 
 

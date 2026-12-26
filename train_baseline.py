@@ -1,4 +1,4 @@
-"""Train B0 through B7 from scratch. Historical train.py stays separate."""
+"""Train B0 through B8 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -19,26 +19,27 @@ from evaluate_drive import make_model, evaluate_model, _counts, _metrics_from_co
 SEEDS = (42, 123, 2026)
 EPOCHS = 200
 BATCH = 4
+B8_SIZE = (592, 592)
 # Epoch 1 uses Adam's initial rate. The final epoch uses eta_min.
 B6_SCHEDULE = dict(name="CosineAnnealingLR", T_max=EPOCHS - 1, eta_min=1e-5, step="epoch")
 B7_SCHEDULE = dict(name="CosineAnnealingLR", hold_epochs=150, T_max=EPOCHS - 150,
                    eta_min=1e-4, step="epoch")
 
 
-def training_mask(path, device):
+def training_mask(path, device, size):
     with Image.open(path) as im:
-        pixels = np.asarray(im.convert("L").resize(SIZE, Image.Resampling.NEAREST)) >= 128
+        pixels = np.asarray(im.convert("L").resize(size, Image.Resampling.NEAREST)) >= 128
     return torch.tensor(pixels, dtype=torch.float32, device=device)
 
 
-def samples(ids, device, training, fov_only=False):
+def samples(ids, device, training, fov_only=False, *, size=SIZE):
     for _, path, label, fov in pairs(ids):
         with Image.open(path) as im:
-            x = input_tensor(im).to(device)
+            x = input_tensor(im, size).to(device)
         if training:
-            sample = (x, training_mask(label, device))
+            sample = (x, training_mask(label, device, size))
             if fov_only:
-                sample += (training_mask(fov, device),)
+                sample += (training_mask(fov, device, size),)
             yield sample
         else:
             yield x.unsqueeze(0), mask(label), mask(fov)
@@ -186,13 +187,14 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
             if epoch % 25 == 0 or epoch == 1:
                 print(seed, epoch, best, flush=True)
     del model, optimizer, scheduler
-    result = evaluate_model(weights, out)
+    result = evaluate_model(weights, out, model_size=tuple(xs.shape[-2:])[::-1])
     return dict(seed=seed, epoch=best_epoch, **result["fixed_summary"])
 
 
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--high-res", action="store_true", help="B8: 592 x 592 inputs with full-image BCE")
     group.add_argument("--delayed-cosine", action="store_true",
                        help="B7: hold 0.001 for 150 epochs, then cosine decay to 0.0001")
     group.add_argument("--cosine", action="store_true", help="B6: cosine decay from 0.001 to 0.00001")
@@ -210,7 +212,10 @@ def main():
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
     experiment = "E05"
-    if args.delayed_cosine:
+    size = B8_SIZE if args.high_res else SIZE
+    if args.high_res:
+        experiment = "B8"
+    elif args.delayed_cosine:
         experiment = "B7"
     elif args.cosine:
         experiment = "B6"
@@ -230,7 +235,9 @@ def main():
                   seeds=SEEDS, batch=BATCH, torch=torch.__version__, monai=monai.__version__,
                   device=str(device), loss="BCE FOV" if fov_only else "BCE full image", optimizer="Adam lr=0.001 wd=5e-5",
                   selection="earliest maximum validation macro Dice")
-    if args.delayed_cosine:
+    if args.high_res:
+        config["model_size"] = size
+    elif args.delayed_cosine:
         config["scheduler"] = B7_SCHEDULE
     elif args.cosine:
         config["scheduler"] = B6_SCHEDULE
@@ -244,11 +251,11 @@ def main():
         config["geometry"] = GEOMETRY
     (out / "protocol.json").write_text(json.dumps(config, indent=2), encoding="utf8")
     print(out, flush=True)
-    xs, ys, *extra = [torch.stack(t) for t in zip(*samples(TRAIN, device, True, fov_only))]
+    xs, ys, *extra = [torch.stack(t) for t in zip(*samples(TRAIN, device, True, fov_only, size=size))]
     fovs = extra[0] if fov_only else None
     if fov_only and (fovs.sum(dim=(1, 2)) == 0).any():
         raise ValueError("Empty training FOV")
-    validation_set = list(samples(VALID, device, False))
+    validation_set = list(samples(VALID, device, False, size=size))
     results = []
     for seed in SEEDS:
         results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs,

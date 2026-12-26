@@ -1,4 +1,4 @@
-"""Summarize a completed B0 through B7 run against frozen V1.0, without retuning."""
+"""Summarize a completed B0 through B8 run against frozen V1.0, without retuning."""
 import argparse
 import csv
 import json
@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from sklearn.metrics import average_precision_score
 
-from drive_protocol import ROOT, THRESHOLD, VALID, restore
+from drive_protocol import ROOT, SIZE, THRESHOLD, VALID, restore
 from evaluate_drive import make_model, _sha256_file
 from train_baseline import samples
 
@@ -31,7 +31,7 @@ def main(run):
     if [r["seed"] for r in results] != cfg["seeds"] or cfg["threshold"] != THRESHOLD:
         raise ValueError("Incomplete run or threshold mismatch")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    data = list(samples(VALID, device, False))
+    data_by_size = {}
     model = make_model(device)
     old = ROOT / "models/baselines/V1.0/best_metric_model_segmentation2d_dict.pth"
     paths = [("V1.0", ROOT / "outputs/E04", old)]
@@ -44,7 +44,12 @@ def main(run):
             raise ValueError(f"Report mismatch: {name}")
         model.load_state_dict(torch.load(weights, map_location=device, weights_only=True))
         model.eval()
-        ap, band = diagnostic(model, data)
+        size = SIZE if name == "V1.0" else tuple(cfg.get("model_size", SIZE))
+        if tuple(metadata["model_size"]) != size:
+            raise ValueError(f"Evaluation size mismatch: {name}")
+        if size not in data_by_size:
+            data_by_size[size] = list(samples(VALID, device, False, size=size))
+        ap, band = diagnostic(model, data_by_size[size])
         with (folder / "threshold_summary.csv").open(encoding="utf-8-sig") as f:
             row = next(r for r in csv.DictReader(f) if float(r["threshold"]) == THRESHOLD)
         metrics = {k: float(row["macro_" + k]) for k in ("dice", "iou", "sensitivity", "precision", "specificity")}

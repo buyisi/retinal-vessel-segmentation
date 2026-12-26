@@ -1,4 +1,4 @@
-"""Paired B1 through B7 minus B0 analysis at the preselected operating point."""
+"""Paired B1 through B8 minus B0 analysis at the preselected operating point."""
 import argparse
 import csv
 import json
@@ -73,15 +73,58 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
     title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强", "B4": "BCE + Soft Dice", "B5": "Tversky (FP 0.6 / FN 0.4)",
-             "B6": "余弦退火学习率", "B7": "延迟余弦退火学习率"}[variant] if chinese else variant
+             "B6": "余弦退火学习率", "B7": "延迟余弦退火学习率", "B8": "输入分辨率 592 × 592"}[variant] if chinese else variant
     fig.suptitle(f"{title} vs B0   /   Dice @ {cfg['threshold']:.2f}", fontsize=16)
     fig.savefig(candidate / "comparison.png", dpi=160)
     plt.close(fig)
 
 
-def main(baseline, candidate, plot=False):
+def thin_centerlines(baseline, candidate, cfg):
+    """Exploratory recall on a fixed subset of native DRIVE reference skeletons."""
+    import torch
+    from scipy.ndimage import distance_transform_edt
+    from skimage.morphology import skeletonize
+    from drive_protocol import VALID, THRESHOLD, binary, restore
+    from evaluate_drive import make_model, _sha256_file
+    from train_baseline import samples
+
+    if list(VALID) != cfg["validation"] or THRESHOLD != cfg["threshold"]:
+        raise ValueError("Validation protocol changed")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = make_model(device).eval()
+    records = {}
+    with torch.inference_mode():
+        for run, tag, side in [(baseline, "b0", 512), (candidate, "b8", 592)]:
+            data = []
+            for image_id, (x, y, valid) in zip(VALID, samples(VALID, device, False, size=(side, side))):
+                thin = skeletonize(y) & valid & (distance_transform_edt(y) <= 2)
+                if not thin.any():
+                    raise ValueError(f"No thin centerline for image {image_id}")
+                data.append((image_id, x, thin))
+            for seed in cfg["seeds"]:
+                folder = run / str(seed)
+                report = json.loads((folder / "evaluation_report.json").read_text(encoding="utf8"))
+                weights = folder / "best.pth"
+                if _sha256_file(weights) != report["weights_sha256"]:
+                    raise ValueError(f"Weight mismatch in {folder}")
+                model.load_state_dict(torch.load(weights, map_location=device, weights_only=True))
+                for image_id, x, thin in data:
+                    prob = model(x).sigmoid()[0, 0].cpu().numpy()
+                    pred = binary(restore(prob, thin.shape[::-1]))
+                    row = records.setdefault((seed, image_id), dict(
+                        seed=seed, image_id=image_id, thin_pixels=int(thin.sum())))
+                    row[tag + "_recall"] = float(pred[thin].mean())
+    rows = list(records.values())
+    with (candidate / "thin_centerlines.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+    return {key: float(np.mean([r[key] for r in rows])) for key in ("b0_recall", "b8_recall")}
+
+
+def main(baseline, candidate, plot=False, thin=False):
     cfg, other = [json.loads((d / "protocol.json").read_text()) for d in (baseline, candidate)]
-    if cfg.get("loss") != "BCE full image" or "geometry" in cfg or "lighting" in cfg or "scheduler" in cfg:
+    if cfg.get("loss") != "BCE full image" or "geometry" in cfg or "lighting" in cfg or "scheduler" in cfg or cfg.get("model_size", [512, 512]) != [512, 512]:
         raise ValueError("Expected B0 as the first run")
     if other == dict(cfg, loss="BCE FOV"):
         variant = "B1"
@@ -103,8 +146,15 @@ def main(baseline, candidate, plot=False):
     elif other == dict(cfg, scheduler=dict(name="CosineAnnealingLR", hold_epochs=150,
                                           T_max=50, eta_min=1e-4, step="epoch")):
         variant = "B7"
+    elif other == dict(cfg, model_size=[592, 592]):
+        variant = "B8"
+        for run, size in ((baseline, [512, 512]), (candidate, [592, 592])):
+            for seed in cfg["seeds"]:
+                report = json.loads((run / str(seed) / "evaluation_report.json").read_text(encoding="utf8"))
+                if report["model_size"] != size or report["fixed_threshold"] != cfg["threshold"]:
+                    raise ValueError(f"Evaluation protocol mismatch in {run} for seed {seed}")
     else:
-        raise ValueError("Expected B1 through B7 with all other settings matching B0")
+        raise ValueError("Expected B1 through B8 with all other settings matching B0")
     if variant in ("B6", "B7"):
         schedule = other["scheduler"]
         epochs = np.arange(1, cfg["epochs"] + 1)
@@ -154,6 +204,10 @@ def main(baseline, candidate, plot=False):
         for tag, data in (("b0", a), (tag_b, b)):
             result[f"{tag}_{m}"] = float(np.mean([float(r[m]) for r in data.values()]))
         result["delta_" + m] = result[tag_b + "_" + m] - result["b0_" + m]
+    if thin:
+        if variant != "B8":
+            raise ValueError("--thin is specific to B8")
+        result["thin_centerlines"] = thin_centerlines(baseline, candidate, cfg)
     output = json.dumps(result, indent=2)
     (candidate / "paired.json").write_text(output, encoding="utf8")
     print(output)
@@ -166,5 +220,6 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--plot", action="store_true")
+    parser.add_argument("--thin", action="store_true", help="B8: measure thin centerline recall")
     args = parser.parse_args()
-    main(args.baseline, args.candidate, args.plot)
+    main(args.baseline, args.candidate, args.plot, args.thin)

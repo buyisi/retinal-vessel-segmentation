@@ -49,9 +49,9 @@ def audit():
     return rows
 
 
-def input_tensor(image):
+def input_tensor(image, size=SIZE):
     import torch
-    rgb = image.convert("RGB").resize(SIZE, Image.Resampling.BICUBIC)
+    rgb = image.convert("RGB").resize(size, Image.Resampling.BICUBIC)
     return torch.from_numpy(np.asarray(rgb, dtype=np.float32) / 255).permute(2, 0, 1)
 
 

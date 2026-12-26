@@ -152,7 +152,7 @@ def _write_error_overlay(base_image, target, valid, probability, threshold, outp
     Image.fromarray(np.clip(overlay, 0, 255).astype(np.uint8)).save(output_path)
 
 
-def evaluate_model(weights_path=None, output_dir=None):
+def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE):
     """Evaluate all thresholds and write per-image, aggregate, and visual reports."""
     weights_path = Path(weights_path) if weights_path else (
         PROJECT_ROOT / "best_metric_model_segmentation2d_dict.pth"
@@ -178,7 +178,7 @@ def evaluate_model(weights_path=None, output_dir=None):
     _sync_if_cuda(device)
     model_load_seconds = perf_counter() - load_started
 
-    warmup_tensor = torch.zeros((1, 3, *MODEL_SIZE), dtype=torch.float32, device=device)
+    warmup_tensor = torch.zeros((1, 3, *model_size[::-1]), dtype=torch.float32, device=device)
     with torch.inference_mode():
         warmup_started = perf_counter()
         model(warmup_tensor)
@@ -189,7 +189,7 @@ def evaluate_model(weights_path=None, output_dir=None):
         for image_id, image_path, label_path, fov_path in validation_pairs:
             with Image.open(image_path) as opened_image:
                 base_image = opened_image.convert("RGB")
-            image_tensor = input_tensor(base_image).unsqueeze(0).to(device)
+            image_tensor = input_tensor(base_image, model_size).unsqueeze(0).to(device)
             target, valid = mask(label_path), mask(fov_path)
             if target.shape != valid.shape or target.shape != base_image.size[::-1]:
                 raise ValueError(f"Misaligned masks for {image_id}")
@@ -303,7 +303,7 @@ def evaluate_model(weights_path=None, output_dir=None):
             "metrics use only pixels inside each FOV mask."
         ),
         "validation_image_ids": [pair[0] for pair in validation_pairs],
-        "model_size": list(MODEL_SIZE),
+        "model_size": list(model_size),
         "device": str(device),
         "weights_file": weights_path.name,
         "weights_sha256": _sha256_file(weights_path),

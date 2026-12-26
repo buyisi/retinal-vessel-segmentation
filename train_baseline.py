@@ -1,4 +1,4 @@
-"""Train B0 or B1 from scratch. Historical train.py stays separate."""
+"""Train B0, B1 or B2 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -9,6 +9,7 @@ from datetime import datetime
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 import monai
 from PIL import Image
 from drive_protocol import (ROOT, TRAIN, VALID, SIZE, THRESHOLD, audit, binary,
@@ -50,12 +51,32 @@ def validation(model, validation_set):
     return float(np.mean(scores))
 
 
-def train(seed, out, device, xs, ys, validation_set, fovs=None):
+GEOMETRY = dict(horizontal_flip=0.5, degrees=15, padding="zeros")
+
+
+def augment_geometry(images, labels, generator):
+    """One shared sampling grid per image/label pair; no validation transforms."""
+    n = len(images)
+    angle = (torch.rand(n, generator=generator) * 2 - 1) * np.deg2rad(GEOMETRY["degrees"])
+    flip = torch.rand(n, generator=generator) < GEOMETRY["horizontal_flip"]
+    sign = torch.where(flip, -1., 1.)
+    c, s = angle.cos(), angle.sin()
+    theta = torch.zeros(n, 2, 3)
+    theta[:, 0, 0], theta[:, 0, 1] = sign * c, -sign * s
+    theta[:, 1, 0], theta[:, 1, 1] = s, c
+    grid = F.affine_grid(theta.to(images.device), images.shape, align_corners=False)
+    opts = dict(padding_mode=GEOMETRY["padding"], align_corners=False)
+    return (F.grid_sample(images, grid, mode="bilinear", **opts),
+            F.grid_sample(labels[:, None], grid, mode="nearest", **opts)[:, 0])
+
+
+def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False):
     out.mkdir()
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     order = torch.Generator().manual_seed(seed)
+    augmentation_rng = torch.Generator().manual_seed(seed + 10000)
     model = make_model(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=5e-5)
     best = -1
@@ -68,14 +89,17 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None):
             total = 0
             for idx in torch.randperm(len(xs), generator=order).split(BATCH):
                 optimizer.zero_grad(set_to_none=True)
-                logits = model(xs[idx]).squeeze(1)
+                images, labels = xs[idx], ys[idx]
+                if geometry:
+                    images, labels = augment_geometry(images, labels, augmentation_rng)
+                logits = model(images).squeeze(1)
                 bce = torch.nn.functional.binary_cross_entropy_with_logits
                 if fovs is None:
-                    loss = bce(logits, ys[idx])
+                    loss = bce(logits, labels)
                 else:
                     # Normalize by the number of in-field pixels in this batch.
                     valid = fovs[idx]
-                    loss = (bce(logits, ys[idx], reduction="none") * valid).sum() / valid.sum()
+                    loss = (bce(logits, labels, reduction="none") * valid).sum() / valid.sum()
                 loss.backward()
                 optimizer.step()
                 total += loss.item() * len(idx)
@@ -94,20 +118,26 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--fov-only", action="store_true", help="B1: restrict BCE to the DRIVE field of view")
-    fov_only = parser.parse_args().fov_only
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--geometry", action="store_true", help="B2: paired horizontal flips and rotations")
+    group.add_argument("--fov-only", action="store_true", help="B1: restrict BCE to the DRIVE field of view")
+    args = parser.parse_args()
+    fov_only = args.fov_only
     rows = audit()
     if rows != json.loads((ROOT / "outputs/E01/split.json").read_text(encoding="utf8")):
         raise ValueError("Data changed since E01")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
-    out = ROOT / ("outputs/B1" if fov_only else "outputs/E05") / datetime.now().strftime("%Y%m%d-%H%M%S")
+    experiment = "B2" if args.geometry else ("B1" if fov_only else "E05")
+    out = ROOT / "outputs" / experiment / datetime.now().strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
     config = dict(training=TRAIN, validation=VALID, threshold=THRESHOLD, epochs=EPOCHS,
                   seeds=SEEDS, batch=BATCH, torch=torch.__version__, monai=monai.__version__,
                   device=str(device), loss="BCE FOV" if fov_only else "BCE full image", optimizer="Adam lr=0.001 wd=5e-5",
                   selection="earliest maximum validation macro Dice")
+    if args.geometry:
+        config["geometry"] = GEOMETRY
     (out / "protocol.json").write_text(json.dumps(config, indent=2), encoding="utf8")
     print(out, flush=True)
     xs, ys, *extra = [torch.stack(t) for t in zip(*samples(TRAIN, device, True, fov_only))]
@@ -117,7 +147,7 @@ def main():
     validation_set = list(samples(VALID, device, False))
     results = []
     for seed in SEEDS:
-        results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs))
+        results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs, args.geometry))
         (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf8")
     scores = [r["macro_dice"] for r in results]
     print(out, np.mean(scores), np.std(scores, ddof=1))

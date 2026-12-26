@@ -1,4 +1,4 @@
-"""Paired B1 minus B0 analysis at the preselected operating point."""
+"""Paired B1 or B2 minus B0 analysis at the preselected operating point."""
 import argparse
 import csv
 import json
@@ -29,7 +29,7 @@ def per_image(run, cfg):
     return records
 
 
-def plot_comparison(baseline, candidate, cfg, by_image):
+def plot_comparison(baseline, candidate, cfg, by_image, variant):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -42,7 +42,7 @@ def plot_comparison(baseline, candidate, cfg, by_image):
     grid = fig.add_gridspec(2, len(cfg["seeds"]))
     for col, seed in enumerate(cfg["seeds"]):
         ax = fig.add_subplot(grid[0, col])
-        for root, label, color in [(baseline, "B0", "#425b93"), (candidate, "B1", "#008578")]:
+        for root, label, color in [(baseline, "B0", "#425b93"), (candidate, variant, "#008578")]:
             history = read_csv(root / str(seed) / "history.csv")
             scores = [float(r["validation_macro_dice"]) for r in history]
             epoch = int(np.argmax(scores)) + 1
@@ -57,21 +57,29 @@ def plot_comparison(baseline, candidate, cfg, by_image):
     ax.bar_label(bars, fmt="%+.4f", padding=3)
     ax.margins(y=0.25)
     ax.axhline(0, color="#364253", lw=1)
-    ax.set_title("逐图 Dice 差值（B1 减 B0，三个种子取平均）" if chinese else "Mean Dice difference by image (B1 minus B0)")
+    ax.set_title(f"逐图 Dice 差值（{variant} 减 B0，三个种子取平均）" if chinese else f"Mean Dice difference by image ({variant} minus B0)")
     ax.set_xlabel("DRIVE ID")
     for ax in fig.axes:
         ax.grid(axis="y", alpha=0.2)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
-    fig.suptitle("视野内训练与全图训练对比   /   固定阈值 0.35" if chinese else "FOV vs full-image BCE | threshold 0.35", fontsize=16)
+    title = {"B1": "视野内训练", "B2": "几何增强"}[variant] if chinese else variant
+    fig.suptitle(f"{title} vs B0   /   Dice @ {cfg['threshold']:.2f}", fontsize=16)
     fig.savefig(candidate / "comparison.png", dpi=160)
     plt.close(fig)
 
 
 def main(baseline, candidate, plot=False):
     cfg, other = [json.loads((d / "protocol.json").read_text()) for d in (baseline, candidate)]
-    if cfg.pop("loss") != "BCE full image" or other.pop("loss") != "BCE FOV" or cfg != other:
-        raise ValueError("Expected matching B0 and B1 protocols except for loss")
+    if cfg.get("loss") != "BCE full image" or "geometry" in cfg:
+        raise ValueError("Expected B0 as the first run")
+    if other == dict(cfg, loss="BCE FOV"):
+        variant = "B1"
+    elif other == dict(cfg, geometry=dict(horizontal_flip=0.5, degrees=15, padding="zeros")):
+        variant = "B2"
+    else:
+        raise ValueError("Expected B1 or B2 with all other settings matching B0")
+    tag_b = variant.lower()
     a, b = [per_image(d, cfg) for d in (baseline, candidate)]
     metrics = ("dice", "iou", "sensitivity", "precision", "specificity", "fp", "fn")
     rows = []
@@ -80,7 +88,8 @@ def main(baseline, candidate, plot=False):
         if (x["valid_pixels"] != y["valid_pixels"] or
                 int(x["tp"]) + int(x["fn"]) != int(y["tp"]) + int(y["fn"])):
             raise ValueError(f"Different evaluation masks or labels at {key}")
-        row = dict(seed=key[0], image_id=key[1], b0_dice=x["dice"], b1_dice=y["dice"])
+        row = dict(seed=key[0], image_id=key[1], b0_dice=x["dice"])
+        row[tag_b + "_dice"] = y["dice"]
         for metric in metrics:
             row["delta_" + metric] = float(y[metric]) - float(x[metric])
         rows.append(row)
@@ -93,18 +102,18 @@ def main(baseline, candidate, plot=False):
                 for i in cfg["validation"]}
     rng = np.random.default_rng(42)
     draws = rng.choice(list(by_image.values()), (10000, len(by_image))).mean(axis=1)
-    result = dict(threshold=cfg["threshold"], dice_delta_by_image=by_image,
+    result = dict(candidate=variant, threshold=cfg["threshold"], dice_delta_by_image=by_image,
                   image_wins=sum(v > 0 for v in by_image.values()),
                   dice_interval=np.quantile(draws, [0.025, 0.975]).tolist())
     for m in metrics:
-        for tag, data in (("b0", a), ("b1", b)):
+        for tag, data in (("b0", a), (tag_b, b)):
             result[f"{tag}_{m}"] = float(np.mean([float(r[m]) for r in data.values()]))
-        result["delta_" + m] = result["b1_" + m] - result["b0_" + m]
+        result["delta_" + m] = result[tag_b + "_" + m] - result["b0_" + m]
     output = json.dumps(result, indent=2)
     (candidate / "paired.json").write_text(output, encoding="utf8")
     print(output)
     if plot:
-        plot_comparison(baseline, candidate, cfg, by_image)
+        plot_comparison(baseline, candidate, cfg, by_image, variant)
 
 
 if __name__ == "__main__":

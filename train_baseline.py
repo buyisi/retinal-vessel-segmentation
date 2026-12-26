@@ -1,4 +1,4 @@
-"""Train B0 through B4 from scratch. Historical train.py stays separate."""
+"""Train B0 through B5 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -99,7 +99,22 @@ def soft_dice_loss(logits, labels):
     return (1 - (2 * overlap + eps) / (mass + eps)).mean()
 
 
-def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, lighting=False, bce_dice=False):
+B5_LOSS = dict(alpha_fp=0.6, beta_fn=0.4, smooth=1e-6, scope="full image, per-image Tversky")
+
+
+def tversky_loss(logits, labels):
+    """Penalize soft false positives more heavily than false negatives."""
+    p = logits.sigmoid()
+    tp = (p * labels).sum(dim=(-2, -1))
+    fp = (p * (1 - labels)).sum(dim=(-2, -1))
+    fn = ((1 - p) * labels).sum(dim=(-2, -1))
+    eps = B5_LOSS["smooth"]
+    denominator = tp + B5_LOSS["alpha_fp"] * fp + B5_LOSS["beta_fn"] * fn
+    return (1 - (tp + eps) / (denominator + eps)).mean()
+
+
+def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
+          geometry=False, lighting=False, bce_dice=False, tversky=False):
     out.mkdir()
     random.seed(seed)
     np.random.seed(seed)
@@ -112,7 +127,7 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, 
     weights = out / "best.pth"
     with (out / "history.csv").open("w", newline="") as f:
         log = csv.writer(f)
-        columns = ["epoch", "train_bce", "validation_macro_dice"]
+        columns = ["epoch", "train_tversky_loss" if tversky else "train_bce", "validation_macro_dice"]
         if bce_dice:
             columns.extend(["train_soft_dice_loss", "train_combined_loss"])
         log.writerow(columns)
@@ -128,7 +143,9 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, 
                     images = augment_lighting(images, augmentation_rng)
                 logits = model(images).squeeze(1)
                 bce = torch.nn.functional.binary_cross_entropy_with_logits
-                if bce_dice:
+                if tversky:
+                    loss = tversky_loss(logits, labels)
+                elif bce_dice:
                     pixel_loss = bce(logits, labels)
                     overlap_loss = soft_dice_loss(logits, labels)
                     loss = B4_LOSS["bce_weight"] * pixel_loss + B4_LOSS["dice_weight"] * overlap_loss
@@ -162,6 +179,7 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, 
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--tversky", action="store_true", help="B5: full-image Tversky, FP=0.6 FN=0.4")
     group.add_argument("--bce-dice", action="store_true", help="B4: equal BCE and soft Dice weights")
     group.add_argument("--lighting", action="store_true", help="B3: random brightness and contrast")
     group.add_argument("--geometry", action="store_true", help="B2: paired horizontal flips and rotations")
@@ -175,7 +193,9 @@ def main():
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
     experiment = "E05"
-    if args.bce_dice:
+    if args.tversky:
+        experiment = "B5"
+    elif args.bce_dice:
         experiment = "B4"
     elif args.lighting:
         experiment = "B3"
@@ -189,7 +209,9 @@ def main():
                   seeds=SEEDS, batch=BATCH, torch=torch.__version__, monai=monai.__version__,
                   device=str(device), loss="BCE FOV" if fov_only else "BCE full image", optimizer="Adam lr=0.001 wd=5e-5",
                   selection="earliest maximum validation macro Dice")
-    if args.bce_dice:
+    if args.tversky:
+        config["loss"] = B5_LOSS
+    elif args.bce_dice:
         config["loss"] = B4_LOSS
     if args.lighting:
         config["lighting"] = LIGHTING
@@ -205,7 +227,8 @@ def main():
     results = []
     for seed in SEEDS:
         results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs,
-                             geometry=args.geometry, lighting=args.lighting, bce_dice=args.bce_dice))
+                             geometry=args.geometry, lighting=args.lighting,
+                             bce_dice=args.bce_dice, tversky=args.tversky))
         (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf8")
     scores = [r["macro_dice"] for r in results]
     print(out, np.mean(scores), np.std(scores, ddof=1))

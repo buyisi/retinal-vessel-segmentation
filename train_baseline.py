@@ -1,4 +1,4 @@
-"""Train B0 through B8 from scratch. Historical train.py stays separate."""
+"""Train B0 through B9 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -119,14 +119,14 @@ def tversky_loss(logits, labels):
 
 
 def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
-          geometry=False, lighting=False, bce_dice=False, tversky=False, schedule=None):
+          geometry=False, lighting=False, bce_dice=False, tversky=False, schedule=None, attention=False):
     out.mkdir()
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     order = torch.Generator().manual_seed(seed)
     augmentation_rng = torch.Generator().manual_seed(seed + 10000)
-    model = make_model(device)
+    model = make_model(device, attention=attention)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.001, weight_decay=5e-5)
     scheduler = None
     if schedule:
@@ -187,13 +187,14 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
             if epoch % 25 == 0 or epoch == 1:
                 print(seed, epoch, best, flush=True)
     del model, optimizer, scheduler
-    result = evaluate_model(weights, out, model_size=tuple(xs.shape[-2:])[::-1])
+    result = evaluate_model(weights, out, model_size=tuple(xs.shape[-2:])[::-1], attention=attention)
     return dict(seed=seed, epoch=best_epoch, **result["fixed_summary"])
 
 
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--attention", action="store_true", help="B9: additive spatial gates on all four U-Net skips")
     group.add_argument("--high-res", action="store_true", help="B8: 592 x 592 inputs with full-image BCE")
     group.add_argument("--delayed-cosine", action="store_true",
                        help="B7: hold 0.001 for 150 epochs, then cosine decay to 0.0001")
@@ -213,7 +214,9 @@ def main():
     torch.use_deterministic_algorithms(True)
     experiment = "E05"
     size = B8_SIZE if args.high_res else SIZE
-    if args.high_res:
+    if args.attention:
+        experiment = "B9"
+    elif args.high_res:
         experiment = "B8"
     elif args.delayed_cosine:
         experiment = "B7"
@@ -235,7 +238,9 @@ def main():
                   seeds=SEEDS, batch=BATCH, torch=torch.__version__, monai=monai.__version__,
                   device=str(device), loss="BCE FOV" if fov_only else "BCE full image", optimizer="Adam lr=0.001 wd=5e-5",
                   selection="earliest maximum validation macro Dice")
-    if args.high_res:
+    if args.attention:
+        config["attention"] = True
+    elif args.high_res:
         config["model_size"] = size
     elif args.delayed_cosine:
         config["scheduler"] = B7_SCHEDULE
@@ -261,7 +266,7 @@ def main():
         results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs,
                              geometry=args.geometry, lighting=args.lighting,
                              bce_dice=args.bce_dice, tversky=args.tversky,
-                             schedule=config.get("scheduler")))
+                             schedule=config.get("scheduler"), attention=args.attention))
         (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf8")
     scores = [r["macro_dice"] for r in results]
     print(out, np.mean(scores), np.std(scores, ddof=1))

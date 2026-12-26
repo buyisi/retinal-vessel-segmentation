@@ -11,6 +11,7 @@ from time import perf_counter
 
 import numpy as np
 import torch
+from torch import nn
 from PIL import Image
 from monai.networks.nets import UNet
 
@@ -21,15 +22,41 @@ MODEL_SIZE = SIZE
 THRESHOLDS = tuple(round(value / 100, 2) for value in range(5, 100, 5))
 
 
-def make_model(device):
-    return UNet(
+class AttentionSkip(nn.Module):
+    """Gate the encoder features using the aligned deeper features before concatenation."""
+
+    def __init__(self, submodule, channels, deeper_channels):
+        super().__init__()
+        self.submodule = submodule
+        hidden = channels // 2
+        self.encoder_proj = nn.Conv2d(channels, hidden, 1)
+        self.context_proj = nn.Conv2d(deeper_channels, hidden, 1)
+        self.score = nn.Conv2d(hidden, 1, 1)
+
+    def forward(self, x):
+        context = self.submodule(x)
+        features = torch.relu(self.encoder_proj(x) + self.context_proj(context))
+        attention = torch.sigmoid(self.score(features))
+        return torch.cat((attention * x, context), dim=1)
+
+
+def make_model(device, *, attention=False):
+    model = UNet(
         spatial_dims=2,
         in_channels=3,
         out_channels=1,
         channels=(16, 32, 64, 128, 256),
         strides=(2, 2, 2, 2),
         num_res_units=2,
-    ).to(device)
+    )
+    if attention:
+        # Build the complete B0 backbone first to preserve seeded initialization.
+        block = model.model
+        for width, deeper in ((16, 16), (32, 32), (64, 64), (128, 256)):
+            child = block[1].submodule
+            block[1] = AttentionSkip(child, width, deeper)
+            block = child
+    return model.to(device)
 
 
 def _sha256_file(path):
@@ -152,7 +179,7 @@ def _write_error_overlay(base_image, target, valid, probability, threshold, outp
     Image.fromarray(np.clip(overlay, 0, 255).astype(np.uint8)).save(output_path)
 
 
-def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE):
+def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE, attention=False):
     """Evaluate all thresholds and write per-image, aggregate, and visual reports."""
     weights_path = Path(weights_path) if weights_path else (
         PROJECT_ROOT / "best_metric_model_segmentation2d_dict.pth"
@@ -171,7 +198,7 @@ def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     load_started = perf_counter()
-    model = make_model(device)
+    model = make_model(device, attention=attention)
     state = torch.load(weights_path, map_location=device, weights_only=True)
     model.load_state_dict(state)
     model.eval()
@@ -304,6 +331,8 @@ def evaluate_model(weights_path=None, output_dir=None, *, model_size=MODEL_SIZE)
         ),
         "validation_image_ids": [pair[0] for pair in validation_pairs],
         "model_size": list(model_size),
+        "attention": attention,
+        "parameters": sum(p.numel() for p in model.parameters()),
         "device": str(device),
         "weights_file": weights_path.name,
         "weights_sha256": _sha256_file(weights_path),
@@ -354,9 +383,10 @@ def main():
         type=Path,
         default=OUTPUT_ROOT,
     )
+    parser.add_argument("--attention", action="store_true", help="Evaluate B9 attention weights")
     args = parser.parse_args()
 
-    report = evaluate_model(weights_path=args.weights, output_dir=args.output_dir)
+    report = evaluate_model(weights_path=args.weights, output_dir=args.output_dir, attention=args.attention)
     print("Evaluation split: 10-image DRIVE training validation set (FOV only)")
     print(f"Device: {report['device']}")
     print(f"Fixed comparison threshold: {report['fixed_threshold']:.2f}")

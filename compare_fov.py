@@ -1,4 +1,4 @@
-"""Paired B1 through B8 minus B0 analysis at the preselected operating point."""
+"""Paired B1 through B9 minus B0 analysis at the preselected operating point."""
 import argparse
 import csv
 import json
@@ -73,13 +73,14 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
     title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强", "B4": "BCE + Soft Dice", "B5": "Tversky (FP 0.6 / FN 0.4)",
-             "B6": "余弦退火学习率", "B7": "延迟余弦退火学习率", "B8": "输入分辨率 592 × 592"}[variant] if chinese else variant
+             "B6": "余弦退火学习率", "B7": "延迟余弦退火学习率", "B8": "输入分辨率 592 × 592",
+             "B9": "注意力门 U-Net"}[variant] if chinese else variant
     fig.suptitle(f"{title} vs B0   /   Dice @ {cfg['threshold']:.2f}", fontsize=16)
     fig.savefig(candidate / "comparison.png", dpi=160)
     plt.close(fig)
 
 
-def thin_centerlines(baseline, candidate, cfg):
+def thin_centerlines(baseline, candidate, cfg, variant):
     """Exploratory recall on a fixed subset of native DRIVE reference skeletons."""
     import torch
     from scipy.ndimage import distance_transform_edt
@@ -91,10 +92,11 @@ def thin_centerlines(baseline, candidate, cfg):
     if list(VALID) != cfg["validation"] or THRESHOLD != cfg["threshold"]:
         raise ValueError("Validation protocol changed")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = make_model(device).eval()
+    candidate_side = 592 if variant == "B8" else 512
     records = {}
     with torch.inference_mode():
-        for run, tag, side in [(baseline, "b0", 512), (candidate, "b8", 592)]:
+        for run, tag, side in [(baseline, "b0", 512), (candidate, variant.lower(), candidate_side)]:
+            model = make_model(device, attention=tag == "b9").eval()
             data = []
             for image_id, (x, y, valid) in zip(VALID, samples(VALID, device, False, size=(side, side))):
                 thin = skeletonize(y) & valid & (distance_transform_edt(y) <= 2)
@@ -119,12 +121,13 @@ def thin_centerlines(baseline, candidate, cfg):
         writer = csv.DictWriter(f, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
-    return {key: float(np.mean([r[key] for r in rows])) for key in ("b0_recall", "b8_recall")}
+    return {key: float(np.mean([r[key] for r in rows])) for key in ("b0_recall", variant.lower() + "_recall")}
 
 
 def main(baseline, candidate, plot=False, thin=False):
     cfg, other = [json.loads((d / "protocol.json").read_text()) for d in (baseline, candidate)]
-    if cfg.get("loss") != "BCE full image" or "geometry" in cfg or "lighting" in cfg or "scheduler" in cfg or cfg.get("model_size", [512, 512]) != [512, 512]:
+    if (cfg.get("loss") != "BCE full image" or "geometry" in cfg or "lighting" in cfg
+            or "scheduler" in cfg or cfg.get("attention") or cfg.get("model_size", [512, 512]) != [512, 512]):
         raise ValueError("Expected B0 as the first run")
     if other == dict(cfg, loss="BCE FOV"):
         variant = "B1"
@@ -148,13 +151,18 @@ def main(baseline, candidate, plot=False, thin=False):
         variant = "B7"
     elif other == dict(cfg, model_size=[592, 592]):
         variant = "B8"
-        for run, size in ((baseline, [512, 512]), (candidate, [592, 592])):
+    elif other == dict(cfg, attention=True):
+        variant = "B9"
+    else:
+        raise ValueError("Expected B1 through B9 with all other settings matching B0")
+    if variant in ("B8", "B9"):
+        for run, protocol in ((baseline, cfg), (candidate, other)):
             for seed in cfg["seeds"]:
                 report = json.loads((run / str(seed) / "evaluation_report.json").read_text(encoding="utf8"))
-                if report["model_size"] != size or report["fixed_threshold"] != cfg["threshold"]:
+                if (report["model_size"] != protocol.get("model_size", [512, 512])
+                        or report.get("attention", False) != protocol.get("attention", False)
+                        or report["fixed_threshold"] != cfg["threshold"]):
                     raise ValueError(f"Evaluation protocol mismatch in {run} for seed {seed}")
-    else:
-        raise ValueError("Expected B1 through B8 with all other settings matching B0")
     if variant in ("B6", "B7"):
         schedule = other["scheduler"]
         epochs = np.arange(1, cfg["epochs"] + 1)
@@ -205,9 +213,9 @@ def main(baseline, candidate, plot=False, thin=False):
             result[f"{tag}_{m}"] = float(np.mean([float(r[m]) for r in data.values()]))
         result["delta_" + m] = result[tag_b + "_" + m] - result["b0_" + m]
     if thin:
-        if variant != "B8":
-            raise ValueError("--thin is specific to B8")
-        result["thin_centerlines"] = thin_centerlines(baseline, candidate, cfg)
+        if variant not in ("B8", "B9"):
+            raise ValueError("--thin is specific to B8 and B9")
+        result["thin_centerlines"] = thin_centerlines(baseline, candidate, cfg, variant)
     output = json.dumps(result, indent=2)
     (candidate / "paired.json").write_text(output, encoding="utf8")
     print(output)
@@ -220,6 +228,6 @@ if __name__ == "__main__":
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--plot", action="store_true")
-    parser.add_argument("--thin", action="store_true", help="B8: measure thin centerline recall")
+    parser.add_argument("--thin", action="store_true", help="B8/B9: measure thin centerline recall")
     args = parser.parse_args()
     main(args.baseline, args.candidate, args.plot, args.thin)

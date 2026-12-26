@@ -1,4 +1,4 @@
-"""Summarize a completed B0 through B8 run against frozen V1.0, without retuning."""
+"""Summarize a completed B0 through B9 run against frozen V1.0, without retuning."""
 import argparse
 import csv
 import json
@@ -32,7 +32,6 @@ def main(run):
         raise ValueError("Incomplete run or threshold mismatch")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     data_by_size = {}
-    model = make_model(device)
     old = ROOT / "models/baselines/V1.0/best_metric_model_segmentation2d_dict.pth"
     paths = [("V1.0", ROOT / "outputs/E04", old)]
     paths += [(str(r["seed"]), run / str(r["seed"]), run / str(r["seed"]) / "best.pth")
@@ -42,6 +41,10 @@ def main(run):
         metadata = json.loads((folder / "evaluation_report.json").read_text(encoding="utf8"))
         if metadata["weights_sha256"] != _sha256_file(weights) or metadata["fixed_threshold"] != THRESHOLD:
             raise ValueError(f"Report mismatch: {name}")
+        attention = name != "V1.0" and cfg.get("attention", False)
+        if metadata.get("attention", False) != attention:
+            raise ValueError(f"Architecture mismatch: {name}")
+        model = make_model(device, attention=attention)
         model.load_state_dict(torch.load(weights, map_location=device, weights_only=True))
         model.eval()
         size = SIZE if name == "V1.0" else tuple(cfg.get("model_size", SIZE))

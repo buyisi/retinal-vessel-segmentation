@@ -1,4 +1,4 @@
-"""Paired B1 through B5 minus B0 analysis at the preselected operating point."""
+"""Paired B1 through B6 minus B0 analysis at the preselected operating point."""
 import argparse
 import csv
 import json
@@ -38,8 +38,17 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
     if chinese:
         plt.rcParams["font.family"] = "Microsoft YaHei"
     plt.rcParams["axes.unicode_minus"] = False
-    fig = plt.figure(figsize=(12, 7), layout="constrained")
-    grid = fig.add_gridspec(2, len(cfg["seeds"]))
+    scheduled = variant == "B6"
+    fig = plt.figure(figsize=(12, 9 if scheduled else 7), layout="constrained")
+    grid = fig.add_gridspec(3 if scheduled else 2, len(cfg["seeds"]))
+    if scheduled:
+        ax = fig.add_subplot(grid[2, :])
+        history = read_csv(candidate / str(cfg["seeds"][0]) / "history.csv")
+        ax.axhline(0.001, ls="--", color="#425b93", label="B0")
+        ax.plot([int(r["epoch"]) for r in history], [float(r["learning_rate"]) for r in history],
+                color="#008578", label="B6")
+        ax.set(xlabel="Epoch", ylabel="Learning rate", xlim=(1, cfg["epochs"]))
+        ax.legend(frameon=False)
     for col, seed in enumerate(cfg["seeds"]):
         ax = fig.add_subplot(grid[0, col])
         for root, label, color in [(baseline, "B0", "#425b93"), (candidate, variant, "#008578")]:
@@ -63,7 +72,8 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
         ax.grid(axis="y", alpha=0.2)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
-    title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强", "B4": "BCE + Soft Dice", "B5": "Tversky (FP 0.6 / FN 0.4)"}[variant] if chinese else variant
+    title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强", "B4": "BCE + Soft Dice", "B5": "Tversky (FP 0.6 / FN 0.4)",
+             "B6": "余弦退火学习率"}[variant] if chinese else variant
     fig.suptitle(f"{title} vs B0   /   Dice @ {cfg['threshold']:.2f}", fontsize=16)
     fig.savefig(candidate / "comparison.png", dpi=160)
     plt.close(fig)
@@ -71,7 +81,7 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
 
 def main(baseline, candidate, plot=False):
     cfg, other = [json.loads((d / "protocol.json").read_text()) for d in (baseline, candidate)]
-    if cfg.get("loss") != "BCE full image" or "geometry" in cfg or "lighting" in cfg:
+    if cfg.get("loss") != "BCE full image" or "geometry" in cfg or "lighting" in cfg or "scheduler" in cfg:
         raise ValueError("Expected B0 as the first run")
     if other == dict(cfg, loss="BCE FOV"):
         variant = "B1"
@@ -87,8 +97,19 @@ def main(baseline, candidate, plot=False):
     elif other == dict(cfg, loss=dict(alpha_fp=0.6, beta_fn=0.4, smooth=1e-6,
                                      scope="full image, per-image Tversky")):
         variant = "B5"
+    elif other == dict(cfg, scheduler=dict(name="CosineAnnealingLR", T_max=cfg["epochs"] - 1,
+                                          eta_min=1e-5, step="epoch")):
+        variant = "B6"
+        epochs = np.arange(cfg["epochs"])
+        expected = 1e-5 + (0.001 - 1e-5) * (1 + np.cos(np.pi * epochs / (cfg["epochs"] - 1))) / 2
+        for seed in cfg["seeds"]:
+            history = read_csv(candidate / str(seed) / "history.csv")
+            if ([int(r["epoch"]) for r in history] != list(epochs + 1) or
+                    not np.allclose([float(r["learning_rate"]) for r in history], expected,
+                                    rtol=1e-9, atol=1e-12)):
+                raise ValueError(f"Unexpected learning rate schedule for seed {seed}")
     else:
-        raise ValueError("Expected B1 through B5 with all other settings matching B0")
+        raise ValueError("Expected B1 through B6 with all other settings matching B0")
     tag_b = variant.lower()
     a, b = [per_image(d, cfg) for d in (baseline, candidate)]
     metrics = ("dice", "iou", "sensitivity", "precision", "specificity", "fp", "fn")

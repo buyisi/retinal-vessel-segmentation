@@ -120,8 +120,10 @@ def tversky_loss(logits, labels):
 
 def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
           geometry=False, lighting=False, bce_dice=False, tversky=False, schedule=None,
-          attention=False, multiscale=False):
-    out.mkdir()
+          attention=False, multiscale=False, final_only=False):
+    if final_only and (validation_set is not None or bce_dice or tversky or schedule):
+        raise ValueError("Fixed-epoch B12 training requires BCE and no validation data")
+    out.mkdir(exist_ok=final_only)
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -142,7 +144,7 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
             columns.extend(["train_soft_dice_loss", "train_combined_loss"])
         if schedule:
             columns.append("learning_rate")
-        log.writerow(columns)
+        log.writerow(columns[:2] if final_only else columns)
         for epoch in range(1, EPOCHS + 1):
             model.train()
             total = total_bce = total_dice = 0
@@ -172,6 +174,12 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
                 loss.backward()
                 optimizer.step()
                 total += loss.item() * len(idx)
+            if final_only:
+                log.writerow([epoch, total / len(xs)])
+                if epoch % 50 == 0:
+                    f.flush()
+                    print(epoch, round(total / len(xs), 5), flush=True)
+                continue
             score = validation(model, validation_set)
             if bce_dice:
                 log.writerow([epoch, total_bce / len(xs), score, total_dice / len(xs), total / len(xs)])
@@ -187,6 +195,11 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, *,
                 torch.save(model.state_dict(), weights)
             if epoch % 25 == 0 or epoch == 1:
                 print(seed, epoch, best, flush=True)
+    if final_only:
+        pending = out / "final.tmp"
+        torch.save(model.state_dict(), pending)
+        pending.replace(out / "final.pth")
+        return
     del model, optimizer, scheduler
     result = evaluate_model(weights, out, model_size=tuple(xs.shape[-2:])[::-1],
                             attention=attention, multiscale=multiscale)

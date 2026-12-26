@@ -1,0 +1,10 @@
+*.pth
+*.png
+*.gif
+*.tif
+
+runs/
+data/
+.venv/
+
+models/

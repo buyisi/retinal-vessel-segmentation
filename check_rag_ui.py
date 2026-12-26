@@ -8,6 +8,7 @@ from rag import ROOT
 def run():
     app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=120).run()
     assert not app.exception, app.exception
+    app.button(key="read_notes").click().run()
     app.radio(key="agent_backend_selection").set_value("本地 Qwen")
     app.radio(key="chat_mode").set_value("项目知识库（RAG）")
     app.run()

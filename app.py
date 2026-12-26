@@ -1,5 +1,6 @@
 """Local retinal-vessel segmentation and Agent UI (Streamlit)."""
 
+from html import escape
 from drive_protocol import THRESHOLD
 from hashlib import sha256
 import json
@@ -20,8 +21,7 @@ from llm_client import (
     DEFAULT_LOCAL_MODEL,
     DEFAULT_MODEL,
 )
-from ui_agent import run_chat_turn
-
+from ui_agent import run_chat_turn, guided_comparison
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 OUTPUT_DIR = PROJECT_ROOT / "outputs"
@@ -50,20 +50,14 @@ def inspect_image(image, original_mode):
     if width < 64 or height < 64:
         blockers.append("图像任一边小于 64 像素，信息量太少，暂不建议分割。")
     elif width < 512 or height < 512:
-        warnings.append(
-            "图像至少一边小于 512 像素；模型会放大到 512×512，细小血管可能丢失。"
-        )
+        warnings.append("图像至少一边小于 512 像素；模型会放大到 512×512，细小血管可能丢失。")
 
     aspect_ratio = width / height
     if aspect_ratio < 0.80 or aspect_ratio > 1.25:
-        warnings.append(
-            "宽高比例明显偏离 DRIVE 近方形图像；当前模型会缩放到 512×512，可能产生拉伸。"
-        )
+        warnings.append("宽高比例明显偏离 DRIVE 近方形图像；当前模型会缩放到 512×512，可能产生拉伸。")
 
     if original_mode in {"1", "L", "I", "F"}:
-        warnings.append(
-            "原图是灰度图；模型训练输入是 RGB 彩色眼底图，程序会转成 RGB 后再处理。"
-        )
+        warnings.append("原图是灰度图；模型训练输入是 RGB 彩色眼底图，程序会转成 RGB 后再处理。")
     else:
         red, green, blue = image.split()
         same_channels = (
@@ -71,9 +65,7 @@ def inspect_image(image, original_mode):
             and ImageChops.difference(green, blue).getbbox() is None
         )
         if same_channels:
-            warnings.append(
-                "三个颜色通道几乎相同，图像看起来接近灰度；与训练用彩色图有差异。"
-            )
+            warnings.append("三个颜色通道几乎相同，图像看起来接近灰度；与训练用彩色图有差异。")
 
     channel_std = ImageStat.Stat(image).stddev
     if max(channel_std) < 2.5:
@@ -114,13 +106,19 @@ def find_exact_drive_image(upload_bytes):
 
 
 def run_local_segmentation(upload_bytes, filename, threshold):
-    return predict(upload_bytes, find_exact_drive_image(upload_bytes), mode, release, threshold,
-                   session_dir / mode)
+    return predict(
+        upload_bytes,
+        find_exact_drive_image(upload_bytes),
+        mode,
+        release,
+        threshold,
+        session_dir / uuid4().hex / mode,
+    )
 
 
 def persist_comparison_result(comparison, segmentation_result, label_name):
     """Save the latest masks, error overlay, and a small metrics report locally."""
-    comparison_dir = OUTPUT_DIR / "comparison"
+    comparison_dir = Path(segmentation_result["prediction_path"]).parent / "comparison"
     comparison_dir.mkdir(parents=True, exist_ok=True)
 
     overlay_path = comparison_dir / "ui_latest_error_overlay.png"
@@ -132,11 +130,7 @@ def persist_comparison_result(comparison, segmentation_result, label_name):
     prediction_mask_path.write_bytes(comparison["prediction_mask_png"])
     manual_mask_path.write_bytes(comparison["manual_mask_png"])
 
-    report = {
-        key: value
-        for key, value in comparison.items()
-        if not key.endswith("_png")
-    }
+    report = {key: value for key, value in comparison.items() if not key.endswith("_png")}
     report.update(
         {
             "input_filename": segmentation_result["input_filename"],
@@ -198,6 +192,7 @@ def make_comparison_context(comparison, segmentation_result, current_upload_hash
         "这些是统计差异，不包含图像像素；原因只能作为待核查假设。"
     )
 
+
 def show_evidence(entry):
     if "retrieval" not in entry:
         return
@@ -231,90 +226,613 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("眼底血管分割学习助手")
-st.caption(
-    "本机学习界面 · U-Net 在本机运行 · Agent 只接收文字和结果摘要"
-)
 
-st.sidebar.header("图片与运行设置")
-uploaded_file = st.sidebar.file_uploader(
-    "选择一张眼底图像",
-    type=["tif", "tiff", "png", "jpg", "jpeg"],
-    help="当前 U-Net 是用 DRIVE 彩色眼底照片训练的。",
-)
-manual_label_file = st.sidebar.file_uploader(
-    "人工血管金标（可选）",
-    type=["png", "tif", "tiff", "gif"],
-    help="黑色为背景、白色为血管；必须对应当前图片，保持相同尺寸、方向和裁剪范围。",
-    key="manual_vessel_label_upload",
-)
+state = st.session_state
+ANALYSIS, CHAT, EVALUATION, LOG = "图像分割", "Agent 对话", "模型评价", "运行记录"
+PAGES = (ANALYSIS, CHAT, EVALUATION, LOG)
+STEPS = ("选择图片", "预览设置", "查看结果", "对比验证")
+IMAGE_CHAT, KNOWLEDGE = "图片与工具", "项目知识库（RAG）"
+state.setdefault("stage", 0)
+state.setdefault("mode", MODES[0] if WEIGHTS_PATH.is_file() else MODES[1])
+state.setdefault("threshold", THRESHOLD)
+state.setdefault("runs", [])
+GOLD_QUESTION = "根据金标对比解释误检和漏检，区分事实与可能原因"
+MODES_QUESTION = "解释三模式对比"
+RESULT_QUESTION = "解释当前分割结果，不重新分割"
 release = latest_run()
-session_dir = OUTPUT_DIR / "ui" / st.session_state.setdefault("session_id", uuid4().hex)
-mode = st.sidebar.radio("分割模式", MODES, horizontal=True)
-st.sidebar.caption({"原始": "历史 U-Net · 512 × 512", "快速": "B14 · 种子 123 · 592 × 592",
-                    "集成": "B14 · 三模型概率平均 · 592 × 592"}[mode])
+session_dir = OUTPUT_DIR / "ui" / state.setdefault("session_id", uuid4().hex)
+# A widget disappears on other pages. Keep the connection settings within this session only.
+for name in (
+    "agent_backend_selection",
+    "bridge_model",
+    "bridge_url",
+    "zhiqiao_api_key_input",
+    "chat_mode",
+    "rag_generate_local",
+    "rag_generate_zhiqiao",
+):
+    if name in state:
+        state[name] = state[name]
+
+
+def clear_scores():
+    for key in ("manual_comparison_result", "manual_comparison_error", "mode_results"):
+        state.pop(key, None)
+
+
+def clear_prediction():
+    clear_scores()
+    state.pop("segment_result", None)
+    state.pop("segment_error", None)
+
+
+def open_stage(step, view="金标对比"):
+    state.workspace = ANALYSIS
+    state.stage = step
+    if step == 3:
+        state.last_check = view
+        state.check_view = view
+
+
+def change_picture():
+    clear_prediction()
+    for key in ("photo", "label", "active_segment", "file_problem"):
+        state.pop(key, None)
+    state.stage = 0
+    state.workspace = ANALYSIS
+
+
+def choose_picture(file):
+    change_picture()
+    state.photo = file
+    state.stage = 1
+
+
+def choose_label(file=None):
+    clear_scores()
+    state.label = file
+
+
+def go_chat(topic):
+    state.workspace = CHAT
+    state.chat_mode = topic
+
+
+def explain(question):
+    go_chat(IMAGE_CHAT)
+    # Only the local backend may start without the cloud usage notice.
+    if state.get("agent_backend_selection", "本地 Qwen") == "本地 Qwen":
+        state.pending_local = question
+
+
+def explain_button(question, key):
+    local = state.get("agent_backend_selection", "本地 Qwen") == "本地 Qwen"
+    title = ("让本地千问解释" if local else "去智桥对话确认解释") + (
+        "误检与漏检" if key == "explain_gold" else "三模式差异"
+    )
+    st.button(title, key=key, on_click=explain, args=(question,))
+
+
+def remember(run):
+    clear_scores()
+    state.threshold = run["threshold"]
+    state.active_segment = (upload_hash, mode, state.threshold, release)
+    state.segment_result = dict(
+        **run,
+        upload_hash=upload_hash,
+        input_bytes=image_bytes,
+        input_filename=uploaded_file.name,
+        threshold_used=state.threshold,
+    )
+    state.stage = 2
+    state.runs.insert(
+        0,
+        dict(
+            file=uploaded_file.name,
+            mode=mode,
+            threshold=state.threshold,
+            percent=run["predicted_vessel_pixel_percent"],
+            elapsed=run["elapsed_seconds"],
+            device=run["device"],
+            mask=run["prediction_path"],
+            probability=run["probability_path"],
+        ),
+    )
+    del state.runs[20:]
+
+
+def stats(items):
+    cells = "".join(
+        f"<div><small>{escape(label)}</small><strong>{escape(str(number))}</strong></div>"
+        for label, number in items
+    )
+    st.html(f'<section class="figure-stats">{cells}</section>')
+
+
+def local_file(path):
+    copy = BytesIO(path.read_bytes())
+    copy.name = path.name
+    return copy
+
+
+def load_sample(path):
+    try:
+        choose_picture(local_file(path))
+    except OSError:
+        state.file_problem = "本机示例已移动，请上传图片。"
+
+
+def take_upload(key, callback):
+    if state.get(key) is not None:
+        callback(state[key])
+
+
+def matching_gold():
+    if not image_bytes:
+        return None
+    path = find_exact_drive_image(image_bytes)
+    if not path or not path.stem.endswith("_training"):
+        return None
+    label = path.parent.parent / "1st_manual" / (path.stem.split("_")[0] + "_manual1.gif")
+    return label if label.is_file() else None
+
+
+def show_steps():
+    nodes = []
+    for i, name in enumerate(STEPS):
+        cls = "current" if i == state.stage else ("past" if i < state.stage else "")
+        n = "✓" if i < state.stage else i + 1
+        nodes.append(f'<div class="node {cls}"><b>{n}</b>{name}</div>')
+    st.html('<div class="flow">' + "<i></i>".join(nodes) + "</div>")
+
+
+def select_image():
+    sample = DRIVE_IMAGE_DIRS[1] / "21_training.tif"
+    left, right = st.columns([1.22, 1]) if sample.is_file() else (st.container(), None)
+    with left, st.container(key="filebox"):
+        st.subheader("选择一张眼底照片")
+        st.caption("上传彩色原图，人工血管标注可以在分割后添加。")
+        st.file_uploader(
+            "上传眼底照片",
+            type=["tif", "tiff", "png", "jpg", "jpeg"],
+            key="image_upload",
+            label_visibility="collapsed",
+            on_change=take_upload,
+            args=("image_upload", choose_picture),
+        )
+        st.caption("支持 TIFF、PNG、JPG · 在本机处理，无需 API 密钥")
+        if state.get("file_problem"):
+            st.warning(state.file_problem)
+    if right is not None:
+        with right, st.container(key="example"):
+            st.subheader("试用本机示例")
+            try:
+                with Image.open(sample) as source:
+                    preview = source.convert("RGB")
+                with st.container(
+                    horizontal=True, wrap=False, vertical_alignment="center", gap="medium"
+                ):
+                    st.image(preview, width=88)
+                    with st.container():
+                        st.markdown("**DRIVE · 21 号眼底图**")
+                        st.caption(
+                            "训练样本，可体验人工标注对比。"
+                            if (sample.parent.parent / "1st_manual/21_manual1.gif").is_file()
+                            else "训练样本，仅用于演示。"
+                        )
+                st.button(
+                    "使用这张示例",
+                    icon=":material/arrow_forward:",
+                    icon_position="right",
+                    key="use_sample",
+                    on_click=load_sample,
+                    args=(sample,),
+                    width="stretch",
+                )
+            except (OSError, ValueError):
+                st.caption("示例暂不可用，请上传自己的图片。")
+    st.button(
+        "只想查实验或学习概念？打开项目知识库",
+        type="tertiary",
+        on_click=go_chat,
+        args=(KNOWLEDGE,),
+        icon=":material/menu_book:",
+        key="read_notes",
+    )
+
+
+def preview_settings():
+    if image_error or image is None:
+        st.error("无法读取这张图片，请选择完整的 TIFF、PNG 或 JPG 文件。")
+        st.button("重新选图", on_click=change_picture)
+        return
+    left, right = st.columns([1, 1])
+    with left, st.container(key="preview"):
+        with st.container(
+            horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"
+        ):
+            st.markdown("**原图预览**")
+            st.button("重新选图", key="change_preview", type="tertiary", on_click=change_picture)
+        with st.container(horizontal=True, horizontal_alignment="center"):
+            st.image(image, width=320)
+        st.caption(
+            f"{uploaded_file.name} · {image.width} × {image.height} · {original_mode} · {image_format}"
+        )
+    with right, st.container(key="config"):
+        st.subheader("确认分割设置")
+        for message in image_check["blockers"]:
+            st.error(message)
+        for message in image_check["warnings"]:
+            st.warning(message)
+        if not image_check["blockers"] and not image_check["warnings"]:
+            st.caption("图像基础检查通过，可直接使用默认设置。")
+        st.radio(
+            "分割模式",
+            MODES,
+            label_visibility="collapsed",
+            index=MODES.index(mode),
+            horizontal=True,
+            key="mode_choice",
+            on_change=update_settings,
+        )
+        st.caption(
+            {
+                "原始": "历史 U-Net · 512 × 512，便于复现基线。",
+                "快速": "B14 单模型 · 592 × 592，使用种子 123。",
+                "集成": "B14 三模型 · 592 × 592，取平均概率。",
+            }[mode]
+        )
+        with st.expander(f"调节阈值 · 当前 {threshold:.2f}"):
+            st.slider(
+                "血管判定阈值",
+                0.01,
+                0.99,
+                value=threshold,
+                step=0.01,
+                key="cutoff",
+                on_change=update_settings,
+                help="每个像素达到这个概率就标为血管。单图调整不改变批量评价。",
+            )
+            if threshold != THRESHOLD:
+                st.button("恢复默认阈值 0.35", type="tertiary", on_click=reset_cutoff)
+        if not weights_ready:
+            st.warning("缺少所选模式的权重。请切换模式或检查本机模型目录。")
+        if st.button(
+            "开始分割",
+            type="primary",
+            disabled=not can_segment,
+            key="run_segmentation",
+            icon=":material/play_arrow:",
+            width="stretch",
+        ):
+            try:
+                with st.spinner("本机 U-Net 正在提取血管…"):
+                    remember(run_local_segmentation(image_bytes, uploaded_file.name, threshold))
+            except Exception as error:
+                st.error(f"分割未完成，请检查模型和图像。{error}")
+            else:
+                st.rerun()
+        if result:
+            st.button("返回已有结果", on_click=open_stage, args=(2,))
+        st.caption("分割在本机完成。基础检查无法确认照片内容。")
+
+
+def update_settings():
+    state.mode = state.mode_choice
+    state.threshold = state.cutoff
+
+
+def reset_cutoff():
+    state.cutoff = state.threshold = THRESHOLD
+
+
+def download_image(title, data, suffix):
+    st.download_button(
+        title,
+        data,
+        file_name=f"{Path(uploaded_file.name).stem}_{mode}_{suffix}.png",
+        mime="image/png",
+        on_click="ignore",
+        icon=":material/download:",
+    )
+
+
+def modes_page():
+    st.subheader("同图比较 · 原始 / 快速 / 集成")
+    st.caption(f"共用阈值 {threshold:.2f} · 快速使用 B14 种子 123 · 集成使用三个种子的平均概率")
+    st.caption("B14 已用 DRIVE 21–40 号图训练，这些图只适合演示。")
+    if manual_label_file:
+        st.caption(f"使用当前金标 {manual_label_file.name}。可到「金标对比」更换或移除。")
+    else:
+        st.caption("当前只比较预测和速度。若要计算 Dice，请先在「金标对比」添加标注。")
+    ready = (
+        can_segment
+        and release is not None
+        and WEIGHTS_PATH.is_file()
+        and not manual_label_error
+        and (not manual_label_bytes or manual_label_size == image.size)
+    )
+    if not release or not WEIGHTS_PATH.is_file():
+        st.warning("对比需要原始权重和完整 B14 权重。")
+    elif not image:
+        st.info("请先上传眼底图。")
+    elif not ready:
+        st.warning("请检查图片和金标格式、尺寸。")
+    if st.button("运行三模式对比", disabled=not ready, type="primary"):
+        st.session_state.pop("mode_results", None)
+        try:
+            with st.spinner("正在本机运行并计时…"):
+                st.session_state["mode_results"] = compare_modes(
+                    image_bytes,
+                    manual_label_bytes,
+                    find_exact_drive_image(image_bytes),
+                    release,
+                    threshold,
+                    session_dir / "compare",
+                )
+        except Exception as exc:
+            st.error(f"对比失败，请检查权重和标注。{exc}")
+    if "mode_results" in st.session_state:
+        rows, pictures = st.session_state["mode_results"]
+        cols = st.columns(4)
+        cols[0].image(image, caption="原图", width="stretch")
+        for col, title, pic in zip(cols[1:], MODES, pictures):
+            col.image(pic, caption=title, width="stretch")
+        if manual_label_bytes:
+            st.caption(
+                "绿为重合，红为误检，蓝为漏检。金标骨架距背景 ≤2 像素归为细中心线，其余归为粗中心线。"
+            )
+        else:
+            st.info("白色表示预测血管。没有金标时只能比较输出和速度，不能判断准确率。")
+        st.dataframe(rows, hide_index=True, width="stretch")
+        st.caption(
+            "耗时为预热后 5 次前向推理中位数，不含读图与加载。上传图与本地 DRIVE 完全匹配时使用视野掩膜。"
+        )
+        explain_button(MODES_QUESTION, "explain_modes")
+
+
+def result_page():
+    with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+        st.subheader("分割结果")
+        st.button("调整设置", key="adjust", icon=":material/tune:", on_click=open_stage, args=(1,))
+    mask = Path(result["prediction_path"])
+    prob = Path(result["probability_path"])
+    if not mask.is_file() or not prob.is_file():
+        st.error("结果文件已移动。请返回设置重新分割。")
+        return
+    st.caption(
+        f"{uploaded_file.name} · {mode}模式 · 阈值 {threshold:.2f} · "
+        f"{result['device'].upper()} · 推理 {result['elapsed_seconds']*1000:.1f} ms"
+    )
+    figure, controls = st.columns([1.16, 1])
+    with figure, st.container(key="report"):
+        with Image.open(mask) as opened:
+            prediction = opened.convert("L")
+        with Image.open(prob) as opened:
+            probability = opened.convert("L")
+        selection = st.segmented_control(
+            "查看图层",
+            ["血管叠加", "二值掩膜", "概率图", "原图"],
+            required=True,
+            default="血管叠加",
+            key="view_layer",
+            label_visibility="collapsed",
+        )
+        red = Image.composite(Image.new("RGB", image.size, (255, 0, 50)), image, prediction)
+        overlay = Image.blend(image, red, 0.62)
+        options = {
+            "血管叠加": (overlay, "红色标出预测血管"),
+            "二值掩膜": (prediction, "白色表示预测血管"),
+            "概率图": (probability, "越亮，预测为血管的概率越高"),
+            "原图": (image, "未叠加预测结果"),
+        }
+        pic, hint = options[selection]
+        with st.container(horizontal=True, horizontal_alignment="center"):
+            st.image(pic, width=390, caption=hint)
+    with controls, st.container(key="nextsteps"):
+        st.subheader("接下来做什么")
+        st.markdown(
+            f"预测血管占比 **{result['predicted_vessel_pixel_percent']:.2f}%**"
+            + ("（视野内）" if result["fov_mask_applied"] else "（全图）")
+        )
+        st.caption("占比表示模型画了多少血管。有人工标注时，可以计算 Dice 判断重合程度。")
+        st.button(
+            "对比人工金标",
+            type="primary",
+            key="to_gold",
+            on_click=open_stage,
+            args=(3,),
+            width="stretch",
+        )
+        st.button(
+            "比较三种模式", key="to_modes", on_click=open_stage, args=(3, "三模式对比"), width="stretch"
+        )
+        with st.container(horizontal=True):
+            st.button(
+                "问 Agent", on_click=go_chat, args=(IMAGE_CHAT,), key="ask_result", width="stretch"
+            )
+            st.button("换一张图", on_click=change_picture, key="new_picture", width="stretch")
+        with st.expander("下载分割结果"):
+            data = BytesIO()
+            overlay.save(data, format="PNG")
+            with st.container(horizontal=True):
+                download_image("血管叠加图", data.getvalue(), "overlay")
+                download_image("二值掩膜", mask.read_bytes(), "mask")
+                download_image("概率图", prob.read_bytes(), "probability")
+
+
+def log_page():
+    st.subheader("本次会话的分割记录")
+    if not state.runs:
+        st.caption("完成一次分割后，这里会列出图片、模式、阈值和结果。")
+        st.button("返回图像分割", on_click=open_stage, args=(state.stage,))
+        return
+    st.caption("最近 20 次单图分割，按最新在前排列。刷新页面会清空这份列表。")
+    rows = [
+        {
+            "图片": item["file"],
+            "分割模式": item["mode"],
+            "阈值": round(item["threshold"], 4),
+            "预测占比 %": round(item["percent"], 2),
+            "推理 ms": round(item["elapsed"] * 1000, 1),
+            "设备": item["device"],
+        }
+        for item in state.runs
+    ]
+    st.dataframe(rows, hide_index=True, width="stretch")
+    with st.expander("查看本地文件位置"):
+        for item in state.runs:
+            st.text(
+                f"{item['file']} · {item['mode']} · {item['threshold']:.2f}\n{item['mask']}\n{item['probability']}"
+            )
+    st.button("返回图像分割", on_click=open_stage, args=(state.stage,))
+
+
+def prepare_gold():
+    state.pop("manual_comparison_result", None)
+    state.pop("manual_comparison_error", None)
+    try:
+        comparison = compare_prediction_to_manual(
+            input_image_bytes=image_bytes,
+            prediction_path=result["prediction_path"],
+            manual_label_bytes=manual_label_bytes,
+            fov_mask_path=result.get("fov_mask_path") if result["fov_mask_applied"] else None,
+        )
+        comparison.update(
+            input_hash=upload_hash,
+            manual_label_hash=manual_label_hash,
+            prediction_hash=sha256(Path(result["prediction_path"]).read_bytes()).hexdigest(),
+            input_filename=uploaded_file.name,
+            manual_label_filename=manual_label_file.name,
+            threshold_used=result["threshold_used"],
+        )
+        comparison.update(persist_comparison_result(comparison, result, manual_label_file.name))
+        state.manual_comparison_result = comparison
+    except (OSError, ValueError, RuntimeError) as exc:
+        state.manual_comparison_error = str(exc)
+
+
+def gold_page():
+    if manual_label_file is None:
+        st.caption("人工金标是人工画出的血管图。选择与原图同尺寸、同方向的黑底白线标注。")
+        gold = matching_gold()
+        if gold:
+            st.button(
+                f"使用配套标注 {gold.name}",
+                type="primary",
+                on_click=choose_label,
+                args=(local_file(gold),),
+                key="paired_label",
+            )
+            st.caption("已按文件内容匹配本机 DRIVE 训练图，分数仅供学习。也可以自行上传其他标注。")
+        st.file_uploader(
+            "上传人工血管金标",
+            type=["png", "tif", "tiff", "gif"],
+            key="gold_upload",
+            on_change=take_upload,
+            args=("gold_upload", choose_label),
+        )
+        return
+    with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"):
+        st.text(f"金标 · {manual_label_file.name}")
+        st.button("更换或移除标注", type="tertiary", on_click=choose_label, key="clear_gold")
+    if manual_label_error:
+        st.error("无法读取人工标注，请更换文件。")
+        return
+    if manual_label_size != image.size:
+        st.error(
+            f"尺寸不匹配。原图 {image.width} × {image.height}，标注 {manual_label_size[0]} × {manual_label_size[1]}。请使用对应原图的标注。"
+        )
+        return
+    if not state.get("manual_comparison_result"):
+        with st.container(horizontal=True, wrap=False, horizontal_alignment="center"):
+            st.image(image, width=176, caption="当前原图")
+            st.image(manual_label_image, width=176, caption="人工标注")
+        st.caption("请确认图像来源和方向一致。请勿将白色圆形的视野掩膜当作血管标注。")
+        if st.button("计算 Dice 并生成差异图", key="run_manual_comparison", type="primary"):
+            prepare_gold()
+            if not state.get("manual_comparison_error"):
+                st.rerun()
+    if state.get("manual_comparison_error"):
+        st.error(state.manual_comparison_error)
+    comparison = state.get("manual_comparison_result")
+    if not comparison:
+        return
+    if not make_comparison_context(comparison, result, upload_hash, manual_label_hash).startswith(
+        "图像："
+    ):
+        st.warning("预测或标注已变化，需重新计算。")
+        st.button("重新计算", on_click=prepare_gold)
+        return
+    stats(
+        [
+            (title, f"{comparison[key]:.4f}")
+            for key, title in [
+                ("dice", "Dice"),
+                ("iou", "IoU"),
+                ("sensitivity", "灵敏度"),
+                ("precision", "精确率"),
+            ]
+        ]
+    )
+    st.caption("绿色为重合，红色为误检，蓝色为漏检。")
+    with st.container(horizontal=True, horizontal_alignment="center"):
+        st.image(comparison["error_overlay_png"], width=410)
+    st.markdown(
+        f"误检 **{comparison['fp']:,}** 像素 · 漏检 **{comparison['fn']:,}** 像素 · "
+        + ("仅统计有效视野" if comparison["fov_mask_applied"] else "按全图统计")
+    )
+    with st.expander("并排查看原图、预测、金标和差异"):
+        for col, data, title in zip(
+            st.columns(4),
+            [
+                image,
+                comparison["prediction_mask_png"],
+                comparison["manual_mask_png"],
+                comparison["error_overlay_png"],
+            ],
+            ["原图", "AI 预测", "人工金标", "差异"],
+        ):
+            col.image(data, caption=title, width="stretch")
+        st.caption(
+            f"正确血管 TP {comparison['tp']:,} · 正确背景 TN {comparison['tn']:,} · 特异度 {comparison['specificity']:.4f}"
+        )
+        st.caption(
+            f"预测占比 {comparison['predicted_vessel_percent']:.2f}% · 金标占比 {comparison['manual_vessel_percent']:.2f}% · 忽略视野外金标 {comparison['ignored_manual_vessel_pixels_outside_fov']} 像素"
+        )
+        st.caption("Dice = 2TP / (2TP + FP + FN)")
+        with st.container(horizontal=True):
+            download_image("下载差异图", comparison["error_overlay_png"], "differences")
+            st.download_button(
+                "下载指标 JSON",
+                Path(comparison["report_path"]).read_bytes(),
+                file_name="comparison.json",
+                mime="application/json",
+                on_click="ignore",
+            )
+    explain_button(GOLD_QUESTION, "explain_gold")
+
+
+st.html(PROJECT_ROOT / "workspace.css")
+st.html("""
+<div class="mast">
+<span class="eye-mark" aria-hidden="true"></span>
+<div><small>RETINA LAB</small><h1>眼底血管分割学习助手</h1></div>
+<span class="local">● &nbsp;本机分割</span></div>
+""")
+page = st.segmented_control(
+    "工作区",
+    PAGES,
+    default=ANALYSIS,
+    required=True,
+    width="stretch",
+    key="workspace",
+    label_visibility="collapsed",
+)
+uploaded_file = state.get("photo")
+manual_label_file = state.get("label")
+mode, threshold = state.mode, state.threshold
 weights_ready = WEIGHTS_PATH.is_file() if mode == "原始" else release is not None
-st.sidebar.subheader("Agent 模型")
-agent_backend_label = st.sidebar.radio(
-    "Agent 模型后端",
-    options=["智桥 API", "本地 Qwen"],
-    horizontal=True,
-    key="agent_backend_selection",
-)
-agent_provider = "local" if agent_backend_label == "本地 Qwen" else "zhiqiao"
-using_local_qwen = agent_provider == "local"
-
-api_model_id = st.sidebar.text_input(
-    "智桥模型 ID",
-    value=os.getenv("ZHIQIAO_MODEL", DEFAULT_MODEL),
-    disabled=using_local_qwen,
-)
-api_base_url = st.sidebar.text_input(
-    "智桥 Base URL",
-    value=os.getenv("ZHIQIAO_BASE_URL", DEFAULT_BASE_URL),
-    disabled=using_local_qwen,
-)
-api_key_input = st.sidebar.text_input(
-    "智桥 API Key（仅智桥模式需要，遮挡输入）",
-    type="password",
-    help=(
-        "仅用于智桥模式，不会写入项目文件，也不要发到聊天框。"
-        "本地 Qwen 模式不会读取或发送这个密钥。"
-    ),
-    disabled=using_local_qwen,
-    key="zhiqiao_api_key_input",
-)
-api_key_available = bool(
-    api_key_input.strip()
-    or os.getenv("ZHIQIAO_API_KEY")
-    or os.getenv("OPENAI_API_KEY")
-)
-if using_local_qwen:
-    model_id = DEFAULT_LOCAL_MODEL
-    base_url = DEFAULT_LOCAL_BASE_URL
-    api_key = None
-    local_qwen_ready = local_qwen_is_running()
-else:
-    model_id = api_model_id.strip() or DEFAULT_MODEL
-    base_url = api_base_url.strip() or DEFAULT_BASE_URL
-    api_key = api_key_input.strip() or None
-    local_qwen_ready = False
-
-backend_name = "本地 Qwen" if using_local_qwen else "智桥 API"
-backend_ready = local_qwen_ready if using_local_qwen else api_key_available
-chat_history_key = (
-    "agent_chat_history_local" if using_local_qwen else "agent_chat_history"
-)
-
-threshold = st.sidebar.slider(
-    "单图探索阈值（不影响批量评价）",
-    min_value=0.05,
-    max_value=0.95,
-    value=THRESHOLD,
-    step=0.05,
-    help="模型输出每个像素是血管的概率；达到阈值后标为血管。",
-)
-
 image = None
 image_error = None
 image_format = None
@@ -356,10 +874,14 @@ if st.session_state.get("compare_signature") != signature:
     st.session_state.pop("mode_results", None)
     st.session_state["compare_signature"] = signature
 if st.session_state.get("active_segment") != (upload_hash, mode, threshold, release):
-    for key in ("segment_result", "manual_comparison_result", "segment_error", "manual_comparison_error"):
+    for key in (
+        "segment_result",
+        "manual_comparison_result",
+        "segment_error",
+        "manual_comparison_error",
+    ):
         st.session_state.pop(key, None)
     st.session_state["active_segment"] = (upload_hash, mode, threshold, release)
-chat_history_key += f"_{mode}_{upload_hash}_{manual_label_hash}_{threshold}"
 can_segment = (
     uploaded_file is not None
     and image_error is None
@@ -368,198 +890,178 @@ can_segment = (
     and weights_ready
 )
 
-run_clicked = st.sidebar.button(
-    "开始分割",
-    type="primary",
-    disabled=not can_segment,
-    width="stretch",
-)
-if uploaded_file is None:
-    st.sidebar.caption("先选择图片，按钮才会启用。")
-elif image_error is not None:
-    st.sidebar.caption("当前文件无法读取，请换一张图片。")
-elif image_check is not None and image_check["blockers"]:
-    st.sidebar.caption("基础检查未通过，暂不启动分割。")
-elif not weights_ready:
-    st.sidebar.caption("没有找到项目模型权重文件。")
-else:
-    st.sidebar.caption("分割调用本机 U-Net，不会使用 API 额度。")
 
-if run_clicked and uploaded_file is not None and image_bytes is not None:
-    try:
-        st.session_state["segment_error"] = None
-        with st.spinner("正在本机运行 U-Net，请稍候…"):
-            run_info = run_local_segmentation(
-                upload_bytes=image_bytes,
-                filename=uploaded_file.name,
-                threshold=threshold,
-            )
-        st.session_state["segment_result"] = {
-            **run_info,
-            "upload_hash": upload_hash,
-            "input_bytes": image_bytes,
-            "input_filename": uploaded_file.name,
-            "threshold_used": threshold,
-        }
-    except Exception as error:
-        st.session_state["segment_error"] = str(error)
+result = state.get("segment_result")
+if state.stage > 1 and not result:
+    state.stage = 1 if uploaded_file else 0
 
-st.sidebar.divider()
-st.sidebar.caption(f"当前 Agent 模型：{model_id}")
-if using_local_qwen:
-    if local_qwen_ready:
-        st.sidebar.success("本地 Qwen 服务：运行中")
+if page == ANALYSIS:
+    show_steps()
+    if state.stage == 0:
+        select_image()
+    elif state.stage == 1:
+        preview_settings()
+    elif state.stage == 2:
+        result_page()
     else:
-        st.sidebar.warning(
-            "本地 Qwen 服务未启动。请运行 start_local_qwen.ps1。"
-        )
-    st.sidebar.caption("本地对话不使用智桥 API 额度。")
-else:
-    st.sidebar.caption(
-        "Agent 对话会使用智桥 API 额度；图片像素不会发送给智桥。"
-    )
-    st.sidebar.caption(
-        "智桥 API Key 状态："
-        + ("已配置（隐藏）" if api_key_available else "未配置")
-    )
-st.sidebar.caption(
-    f"本地 U-Net 权重：{'已找到' if weights_ready else '未找到'}"
-)
-
-if uploaded_file is None:
-    image_status = "未选择"
-elif image_error is not None:
-    image_status = "无法读取"
-else:
-    image_status = image_check["status"]
-
-status_a, status_b, status_c = st.columns(3)
-status_a.metric("图片检查", image_status)
-status_b.metric("分割模式", mode)
-status_c.metric("当前阈值", f"{threshold:.2f}")
-
-image_tab, chat_tab, result_tab, comparison_tab, modes_tab, evaluation_tab, log_tab = st.tabs(
-    ["图片预览", "Agent 对话", "分割结果", "金标对比", "三模式对比", "模型评价", "运行记录"]
-)
-
-with image_tab:
-    st.subheader("输入图片")
-    if uploaded_file is None:
-        st.info("从左侧选择一张图片。上传成功后会在这里预览。")
-    elif image_error is not None:
-        st.error(f"图片无法读取：{image_error}")
-        st.caption("请确认文件没有损坏，并使用 TIFF、PNG 或 JPG 图片。")
-    else:
-        info_col, preview_col = st.columns([1, 2])
-        with info_col:
-            if image_check["blockers"]:
-                st.error(image_check["status"])
-            elif image_check["warnings"]:
-                st.warning(image_check["status"])
-            else:
-                st.success(image_check["status"])
-
-            st.write(f"文件名：{uploaded_file.name}")
-            st.write(f"图像格式：{image_format or '未知'}")
-            st.write(
-                f"像素尺寸：{image_check['width']} × {image_check['height']}"
+        with st.container(
+            horizontal=True, vertical_alignment="center", horizontal_alignment="distribute"
+        ):
+            st.button(
+                "返回分割结果",
+                on_click=open_stage,
+                args=(2,),
+                icon=":material/arrow_back:",
+                type="tertiary",
             )
-            st.write(f"宽高比例：{image_check['aspect_ratio']:.2f}")
-            st.write(f"原始颜色模式：{image_check['original_mode']}")
-            st.write("送入模型时：转换为 RGB")
-
-            for message in image_check["blockers"]:
-                st.error(message)
-            for message in image_check["warnings"]:
-                st.warning(message)
-            if not image_check["blockers"] and not image_check["warnings"]:
-                st.write("文件、尺寸、比例和颜色的基础检查均通过。")
-
-        with preview_col:
-            st.image(image, caption=uploaded_file.name, width="stretch")
-
-        st.info(
-            "适用范围提醒：当前模型用 DRIVE 彩色眼底照片训练，输入会缩放到 512×512。"
-            "这里的规则不能可靠确认图片里是否真的有眼底，也不能判断疾病。"
+            st.caption(f"{uploaded_file.name} · {mode}模式 · 阈值 {threshold:.2f}")
+        if "check_view" not in state:
+            state.check_view = state.get("last_check", "金标对比")
+        check_view = st.segmented_control(
+            "选择对比方式",
+            ["金标对比", "三模式对比"],
+            required=True,
+            key="check_view",
+            label_visibility="collapsed",
         )
-
-with modes_tab:
-    st.subheader("同图比较 · 原始 / 快速 / 集成")
-    st.caption(f"共用阈值 {threshold:.2f} · 快速使用 B14 种子 123 · 集成使用三个种子的平均概率")
-    st.caption("可选上传同尺寸、同方向的血管金标。B14 已用 DRIVE 21–40 号图训练，这些图只适合演示。")
-    ready = (can_segment and release is not None and WEIGHTS_PATH.is_file()
-             and not manual_label_error and (not manual_label_bytes or manual_label_size == image.size))
-    if not release or not WEIGHTS_PATH.is_file():
-        st.warning("对比需要原始权重和完整 B14 权重。")
-    elif not image:
-        st.info("请先在左侧上传眼底图。")
-    elif not ready:
-        st.warning("请检查图片和金标格式、尺寸。")
-    if st.button("运行三模式对比", disabled=not ready, type="primary"):
-        st.session_state.pop("mode_results", None)
-        try:
-            with st.spinner("正在本机运行并计时…"):
-                st.session_state["mode_results"] = compare_modes(
-                    image_bytes, manual_label_bytes, find_exact_drive_image(image_bytes),
-                    release, threshold, session_dir / "compare")
-        except Exception as exc:
-            st.error(f"对比失败，请检查权重和标注。{exc}")
-    if "mode_results" in st.session_state:
-        rows, pictures = st.session_state["mode_results"]
-        cols = st.columns(4)
-        cols[0].image(image, caption="原图", width="stretch")
-        for col, title, pic in zip(cols[1:], MODES, pictures):
-            col.image(pic, caption=title, width="stretch")
-        if manual_label_bytes:
-            st.caption("绿为重合，红为误检，蓝为漏检。金标骨架距背景 ≤2 像素归为细中心线，其余归为粗中心线。")
+        state.last_check = check_view
+        if check_view == "金标对比":
+            gold_page()
         else:
-            st.info("白色表示预测血管。没有金标时只能比较输出和速度，不能判断准确率。")
-        st.dataframe(rows, hide_index=True, width="stretch")
-        st.caption("耗时为预热后 5 次前向推理中位数，不含读图与加载。上传图与本地 DRIVE 完全匹配时使用视野掩膜。")
-        st.info("可在 Agent 对话中输入「解释三模式对比」，对比数据以表格摘要提供，另含文件名等信息，不发送图像像素。")
-
-with chat_tab:
-    st.subheader("Agent 对话")
-    use_rag = st.radio(
-        "选择问答方式", ("图片与工具", "项目知识库（RAG）"), horizontal=True,
-        key="chat_mode", label_visibility="collapsed",
-    ) == "项目知识库（RAG）"
+            modes_page()
+elif page == LOG:
+    log_page()
+elif page == CHAT:
+    if "chat_mode" not in state:
+        state.chat_mode = IMAGE_CHAT if uploaded_file else KNOWLEDGE
+    use_rag = (
+        st.radio(
+            "选择问答方式",
+            (IMAGE_CHAT, KNOWLEDGE),
+            horizontal=True,
+            key="chat_mode",
+            label_visibility="collapsed",
+        )
+        == KNOWLEDGE
+    )
+    if not use_rag:
+        if not uploaded_file:
+            st.caption("这里可以让 Agent 分割图片或解释结果。请先选一张图片。")
+            st.button("去选图", on_click=open_stage, args=(0,))
+        else:
+            st.caption(f"当前图片 · {uploaded_file.name} · {mode}模式 · 阈值 {threshold:.2f}")
+            if result:
+                with st.container(horizontal=True):
+                    st.button("查看分割结果", on_click=open_stage, args=(2,), key="chat_back")
+                    if state.get("manual_comparison_result"):
+                        st.button("查看金标对比", on_click=open_stage, args=(3,), key="chat_gold")
+                    if state.get("mode_results"):
+                        st.button(
+                            "查看三模式对比",
+                            on_click=open_stage,
+                            args=(3, "三模式对比"),
+                            key="chat_modes",
+                        )
+    agent_backend_label = st.radio(
+        "Agent 模型后端", ["本地 Qwen", "智桥 API"], horizontal=True, key="agent_backend_selection"
+    )
+    using_local_qwen = agent_backend_label == "本地 Qwen"
+    agent_provider = "local" if using_local_qwen else "zhiqiao"
+    backend_name = agent_backend_label
+    if using_local_qwen:
+        model_id, base_url, api_key = DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_BASE_URL, None
+        backend_ready = local_qwen_is_running()
+        if not backend_ready:
+            st.caption("本地千问未启动，可运行 start_local_qwen.ps1。知识库仍可直接查原文。")
+    else:
+        api_key = (
+            st.text_input(
+                "智桥 API Key",
+                type="password",
+                key="zhiqiao_api_key_input",
+                help="请勿把密钥发送到聊天框。",
+            ).strip()
+            or None
+        )
+        with st.expander("智桥连接设置"):
+            model_id = (
+                st.text_input(
+                    "智桥模型 ID",
+                    value=(
+                        None if "bridge_model" in state else os.getenv("ZHIQIAO_MODEL", DEFAULT_MODEL)
+                    ),
+                    key="bridge_model",
+                ).strip()
+                or DEFAULT_MODEL
+            )
+            base_url = (
+                st.text_input(
+                    "智桥 Base URL",
+                    value=(
+                        None
+                        if "bridge_url" in state
+                        else os.getenv("ZHIQIAO_BASE_URL", DEFAULT_BASE_URL)
+                    ),
+                    key="bridge_url",
+                ).strip()
+                or DEFAULT_BASE_URL
+            )
+        backend_ready = bool(api_key or os.getenv("ZHIQIAO_API_KEY") or os.getenv("OPENAI_API_KEY"))
+    chat_history_key = (
+        f"photo_history_{agent_provider}_{mode}_{upload_hash}_{manual_label_hash}_{threshold}"
+    )
     if use_rag:
         chat_history_key = "rag_history_" + agent_provider
-        st.caption("查询 B0–B15 的实验记录与分割概念。每次只查当前问题，请写明实验编号。"
-                   "第一条问题会加载本地检索模型。这里不会读取图片或执行分割。")
-        st.info("试着问「B11 单次验证和五折验证的 Dice 分别是多少」或「B14 能报告独立测试 Dice 吗」")
+        st.caption("每次只检索当前问题。可直接问 B0–B15 实验或分割概念，无需图片。")
+        key = "rag_generate_" + agent_provider
         use_llm = st.checkbox(
-            f"用{backend_name}整理资料", value=using_local_qwen and backend_ready,
-            disabled=not backend_ready, key="rag_generate_" + agent_provider,
+            f"用{backend_name}整理资料",
+            value=key not in state and using_local_qwen and backend_ready,
+            disabled=not backend_ready,
+            key="rag_generate_" + agent_provider,
         )
-        if not backend_ready:
-            st.caption("当前对话后端未就绪，仍可本地检索并核对原文。")
-        elif not using_local_qwen:
-            st.caption("勾选后，需生成回答时会向智桥发送本次问题和最多三段项目原文，消耗 API 额度。")
-    elif using_local_qwen:
-        st.caption(
-            "文字问题由本地 Qwen 处理；分割仍由本机 U-Net 处理。"
-            "本地模式不会把对话发给智桥。"
-        )
+        if not using_local_qwen:
+            st.caption("勾选后可能把当前问题和最多三段资料发给智桥，消耗 API 额度。")
+    elif not using_local_qwen:
+        st.caption("智桥会收到文字、文件名和结果摘要，使用 API 额度。图片像素留在本机。")
     else:
+        st.caption("千问只接收文字和结果摘要，图片在本地完成分割。")
+    suggestions = []
+    if use_rag:
+        suggestions = ["B11 单次验证和五折验证的 Dice 分别是多少", "Dice 与 IoU 有什么区别"]
+    elif uploaded_file and backend_ready:
+        if state.get("manual_comparison_result"):
+            suggestions.append(GOLD_QUESTION)
+        if state.get("mode_results"):
+            suggestions.append(MODES_QUESTION)
+        suggestions.append(RESULT_QUESTION if result else "分割这张图片")
+    pending = state.pop("pending_local", None)
+    prompt = pending if using_local_qwen and backend_ready and pending in suggestions else None
+    if suggestions:
         st.caption(
-            "文字问题会发送给智桥；触发分割时，本机 U-Net 处理图片，"
-            "之后通常还会请求智桥总结。图片像素不会上传，但会使用 API 额度。"
+            "点击问题直接发送"
+            + ("，可能使用智桥额度" if not using_local_qwen and (not use_rag or use_llm) else "")
         )
-
+        with st.container(horizontal=True):
+            for i, q in enumerate(suggestions):
+                if st.button(q, key=f"suggest_{int(use_rag)}_{i}_{agent_provider}"):
+                    prompt = q
     chat_history = st.session_state.setdefault(chat_history_key, [])
-    if st.button("清空对话", key=f"clear_agent_chat_{agent_provider}"):
+    if chat_history and st.button("清空对话", key=f"clear_agent_chat_{agent_provider}"):
         st.session_state[chat_history_key] = []
     chat_history = st.session_state[chat_history_key]
     for chat_entry in chat_history:
         render_chat_entry(chat_entry)
 
-    prompt = st.chat_input(
-        "输入实验编号或分割概念，例如 B2 怎么做数据增强" if use_rag
-        else "问项目问题，或要求分割当前选中的图片",
+    typed = st.chat_input(
+        (
+            "输入实验编号或分割概念，例如 B2 怎么做数据增强"
+            if use_rag
+            else "问项目问题，或要求分割当前选中的图片"
+        ),
         max_chars=400 if use_rag else None,
     )
+    prompt = typed or prompt
     if prompt:
         history_for_request = list(chat_history)
         user_entry = {"role": "user", "content": prompt}
@@ -571,10 +1073,12 @@ with chat_tab:
             if use_rag:
                 try:
                     from rag_chat import answer_question
+
                     settings = None
                     if use_llm and backend_ready:
-                        settings = dict(provider=agent_provider, model=model_id,
-                                        api_key=api_key, base_url=base_url)
+                        settings = dict(
+                            provider=agent_provider, model=model_id, api_key=api_key, base_url=base_url
+                        )
                     with st.spinner("正在检索并核对实验资料…"):
                         result = answer_question(prompt, settings=settings)
                     assistant_entry.update(result)
@@ -588,7 +1092,9 @@ with chat_tab:
                     answer = "请先在项目虚拟环境中安装 requirements-rag.txt 中的检索依赖。"
                     st.error(answer)
                 except (OSError, ValueError, RuntimeError) as error:
-                    answer = f"知识库暂不可用（{type(error).__name__}）。请核对知识库文件和本地检索模型。"
+                    answer = (
+                        f"知识库暂不可用（{type(error).__name__}）。请核对知识库文件和本地检索模型。"
+                    )
                     st.error(answer)
             elif not backend_ready:
                 if using_local_qwen:
@@ -598,8 +1104,7 @@ with chat_tab:
                     )
                 else:
                     answer = (
-                        "请先在左侧输入智桥 API Key。输入框会遮挡密钥，"
-                        "不要把密钥粘贴到聊天消息里。"
+                        "请先在上方输入智桥 API Key。输入框会遮挡密钥，" "不要把密钥粘贴到聊天消息里。"
                     )
                 st.error(answer)
             else:
@@ -615,19 +1120,13 @@ with chat_tab:
                         f"是否允许本地分割：{'是' if can_segment else '否'}。"
                     )
                     if image_check["warnings"]:
-                        image_context += " 风险提示：" + "；".join(
-                            image_check["warnings"]
-                        )
+                        image_context += " 风险提示：" + "；".join(image_check["warnings"])
                     if image_check["blockers"]:
-                        image_context += " 阻止原因：" + "；".join(
-                            image_check["blockers"]
-                        )
+                        image_context += " 阻止原因：" + "；".join(image_check["blockers"])
 
                 def segment_selected_image(tool_threshold):
                     if not can_segment or uploaded_file is None or image_bytes is None:
-                        raise RuntimeError(
-                            "请先上传一张通过基础检查且存在模型权重的图片。"
-                        )
+                        raise RuntimeError("请先上传一张通过基础检查且存在模型权重的图片。")
                     return run_local_segmentation(
                         upload_bytes=image_bytes,
                         filename=uploaded_file.name,
@@ -642,34 +1141,50 @@ with chat_tab:
                 )
 
                 image_context += f" 当前分割模式为{mode}。"
+                if result:
+                    image_context += (
+                        f" 最近一次本机分割阈值 {threshold:.2f}，预测占比 "
+                        f"{result['predicted_vessel_pixel_percent']:.2f}%，"
+                        f"推理耗时 {result['elapsed_seconds']*1000:.1f} ms。"
+                        "占比不能代表准确率。解释已有结果时不要再次调用工具。"
+                    )
                 if "mode_results" in st.session_state:
-                    image_context += (" 当前三模式对比（原始为历史模型，快速为种子123，集成为三模型概率平均，B14训练过DRIVE 21–40，单图不能证明泛化，"
-                                      "无金标不得推断准确率）" + json.dumps(st.session_state["mode_results"][0], ensure_ascii=False))
+                    image_context += (
+                        " 当前三模式对比（原始为历史模型，快速为种子123，集成为三模型概率平均，B14训练过DRIVE 21–40，单图不能证明泛化，"
+                        "无金标不得推断准确率）"
+                        + json.dumps(st.session_state["mode_results"][0], ensure_ascii=False)
+                    )
                 try:
                     with st.spinner(f"正在请求{backend_name}…"):
-                        turn_result = run_chat_turn(
-                            history=history_for_request,
-                            user_message=prompt,
-                            provider=agent_provider,
-                            model=model_id,
-                            api_key=api_key,
-                            base_url=base_url,
-                            image_context=image_context,
-                            comparison_context=comparison_context,
-                            default_threshold=threshold,
-                            segment_callback=segment_selected_image,
-                        )
+                        if prompt == GOLD_QUESTION and comparison_context.startswith("图像："):
+                            turn_result = guided_comparison(
+                                state.manual_comparison_result,
+                                comparison_context,
+                                provider=agent_provider,
+                                model=model_id,
+                                api_key=api_key,
+                                base_url=base_url,
+                            )
+                        else:
+                            turn_result = run_chat_turn(
+                                history=history_for_request,
+                                user_message=prompt,
+                                provider=agent_provider,
+                                model=model_id,
+                                api_key=api_key,
+                                base_url=base_url,
+                                image_context=image_context,
+                                comparison_context=comparison_context,
+                                default_threshold=threshold,
+                                segment_callback=segment_selected_image,
+                                allow_tools=prompt
+                                not in (GOLD_QUESTION, MODES_QUESTION, RESULT_QUESTION),
+                            )
                     answer = turn_result["answer"]
                     assistant_entry["model_used"] = turn_result["model_used"]
                     tool_result = turn_result["tool_result"]
                     if tool_result is not None:
-                        st.session_state["segment_result"] = {
-                            **tool_result,
-                            "upload_hash": upload_hash,
-                            "input_bytes": image_bytes,
-                            "input_filename": uploaded_file.name,
-                            "threshold_used": tool_result["threshold"],
-                        }
+                        remember(tool_result)
                         assistant_entry["tool_summary"] = (
                             "本轮已调用本机 U-Net。"
                             f" 阈值 {tool_result['threshold']:.2f}，"
@@ -680,9 +1195,7 @@ with chat_tab:
                         )
                     st.markdown(answer)
                     if assistant_entry.get("model_used"):
-                        st.caption(
-                            f"对话模型：{assistant_entry['model_used']}"
-                        )
+                        st.caption(f"对话模型：{assistant_entry['model_used']}")
                     if assistant_entry.get("tool_summary"):
                         st.info(assistant_entry["tool_summary"])
                 except Exception as error:
@@ -691,295 +1204,14 @@ with chat_tab:
 
             assistant_entry["content"] = answer
         chat_history.append(assistant_entry)
-
-with result_tab:
-    st.subheader("分割结果")
-    stored_error = st.session_state.get("segment_error")
-    if stored_error:
-        st.error(f"本地分割失败：{stored_error}")
-
-    result = st.session_state.get("segment_result")
-    if result is None:
-        st.info("选择图片后点击左侧“开始分割”，或在 Agent 对话中请求分割。")
-    else:
-        current_settings_match = (
-            upload_hash == result["upload_hash"]
-            and abs(threshold - result["threshold_used"]) < 1e-9
-        )
-        if not current_settings_match:
-            st.warning(
-                "下面显示的是上一次运行的结果。当前图片或阈值已经变化；"
-                "点击“开始分割”可生成与当前设置对应的新结果。"
-            )
-
-        input_image = Image.open(BytesIO(result["input_bytes"])).convert("RGB")
-        prediction_path = Path(result["prediction_path"])
-        probability_path = Path(result["probability_path"])
-
-        if prediction_path.is_file() and probability_path.is_file():
-            prediction_image = Image.open(prediction_path).convert("L")
-            probability_image = Image.open(probability_path).convert("L")
-            red_layer = Image.new("RGB", input_image.size, (255, 0, 0))
-            colored_prediction = Image.composite(
-                red_layer,
-                input_image,
-                prediction_image,
-            )
-            overlay_image = Image.blend(input_image, colored_prediction, 0.45)
-
-            result_a, result_b, result_c = st.columns(3)
-            result_a.image(
-                overlay_image,
-                caption="原图叠加（红色为预测血管）",
-                width="stretch",
-            )
-            result_b.image(
-                prediction_image,
-                caption="二值分割图（白色为预测血管）",
-                width="stretch",
-            )
-            result_c.image(
-                probability_image,
-                caption="概率图（越亮表示模型概率越高）",
-                width="stretch",
-            )
-
-            metric_a, metric_b, metric_c = st.columns(3)
-            metric_a.metric("推理设备", result["device"])
-            metric_b.metric(
-                "运行耗时（含模型载入）",
-                f"{result['elapsed_seconds']:.2f} 秒",
-            )
-            metric_c.metric(
-                "预测血管像素比例",
-                f"{result['predicted_vessel_pixel_percent']:.2f}%",
-            )
-            st.caption(
-                f"本次阈值：{result['threshold_used']:.2f}。"
-                "预测血管像素比例不是准确率；没有人工标注时不能据此算 Dice。"
-            )
-            if result["fov_mask_applied"]:
-                st.caption("已找到这张 DRIVE 原图对应的视野遮罩，并在视野外屏蔽预测。")
-            else:
-                st.caption(
-                    "没有与上传图像匹配的 DRIVE 视野遮罩；预测结果未做视野外屏蔽。"
-                )
-        else:
-            st.error("结果图片文件未找到。请重新点击“开始分割”运行。")
-
-with comparison_tab:
-    st.subheader("人工金标对比")
-    st.caption(
-        "上传和当前分割图片对应的人工血管标注。程序要求原图、预测和金标尺寸完全一致，"
-        "不会自动拉伸或裁剪金标。仅尺寸一致仍不能证明金标属于同一张照片，请确认来源和方向。"
-    )
-
-    segmentation_result = st.session_state.get("segment_result")
-    if manual_label_error:
-        st.error(f"人工标注无法读取：{manual_label_error}")
-    elif segmentation_result is None:
-        st.info("先上传图片并运行一次本地 U-Net 分割，再上传对应的人工金标。")
-    elif upload_hash != segmentation_result.get("upload_hash"):
-        st.warning("当前上传图片与最近一次分割的图片不同；请先对当前图片重新分割。")
-    elif manual_label_file is None:
-        st.info("请在左侧上传黑底白线的人工血管标注（PNG、TIFF 或 GIF）。")
-    else:
-        with Image.open(BytesIO(segmentation_result["input_bytes"])) as opened_source:
-            segmentation_size = opened_source.size
-        if manual_label_size != segmentation_size:
-            st.error(
-                f"尺寸不匹配：原图/预测为 {segmentation_size[0]}×{segmentation_size[1]}，"
-                f"金标为 {manual_label_size[0]}×{manual_label_size[1]}。"
-                "请提供同尺寸、同方向、同裁剪范围的标注。"
-            )
-        elif not Path(segmentation_result["prediction_path"]).is_file():
-            st.error("预测分割图文件不存在，请重新运行分割。")
-        else:
-            st.success(
-                f"尺寸匹配：{segmentation_size[0]}×{segmentation_size[1]}。"
-                "请确认金标确实来自这张照片且没有翻转。"
-            )
-            if st.button(
-                "计算 Dice 并生成差异图",
-                key="run_manual_comparison",
-            ):
-                try:
-                    comparison = compare_prediction_to_manual(
-                        input_image_bytes=segmentation_result["input_bytes"],
-                        prediction_path=segmentation_result["prediction_path"],
-                        manual_label_bytes=manual_label_bytes,
-                        fov_mask_path=(
-                            segmentation_result.get("fov_mask_path")
-                            if segmentation_result.get("fov_mask_applied")
-                            else None
-                        ),
-                    )
-                    comparison.update(
-                        {
-                            "input_hash": segmentation_result["upload_hash"],
-                            "manual_label_hash": manual_label_hash,
-                            "prediction_hash": sha256(
-                                Path(segmentation_result["prediction_path"]).read_bytes()
-                            ).hexdigest(),
-                            "input_filename": segmentation_result["input_filename"],
-                            "manual_label_filename": manual_label_file.name,
-                            "threshold_used": segmentation_result["threshold_used"],
-                        }
-                    )
-                    comparison.update(
-                        persist_comparison_result(
-                            comparison,
-                            segmentation_result,
-                            manual_label_file.name,
-                        )
-                    )
-                    st.session_state["manual_comparison_result"] = comparison
-                    st.session_state["manual_comparison_error"] = None
-                except Exception as error:
-                    st.session_state["manual_comparison_error"] = str(error)
-
-    comparison_error = st.session_state.get("manual_comparison_error")
-    if comparison_error:
-        st.error(f"金标对比失败：{comparison_error}")
-
-    comparison = st.session_state.get("manual_comparison_result")
-    comparison_context = make_comparison_context(
-        comparison,
-        segmentation_result,
-        upload_hash,
-        manual_label_hash,
-    )
-    if comparison is not None and comparison_context.startswith("图像："):
-        st.markdown("#### 定量结果")
-        metric_a, metric_b, metric_c, metric_d = st.columns(4)
-        metric_a.metric("Dice", f"{comparison['dice']:.4f}")
-        metric_b.metric("IoU", f"{comparison['iou']:.4f}")
-        metric_c.metric("敏感度", f"{comparison['sensitivity']:.4f}")
-        metric_d.metric("精确率", f"{comparison['precision']:.4f}")
-
-        count_a, count_b, count_c, count_d = st.columns(4)
-        count_a.metric("TP 正确血管", f"{comparison['tp']:,}")
-        count_b.metric("FP 误检", f"{comparison['fp']:,}")
-        count_c.metric("FN 漏检", f"{comparison['fn']:,}")
-        count_d.metric("TN 正确背景", f"{comparison['tn']:,}")
-        st.caption(
-            f"Dice = 2TP / (2TP + FP + FN)。本次阈值 "
-            f"{comparison['threshold_used']:.2f}；"
-            f"预测血管占有效视野 {comparison['predicted_vessel_percent']:.2f}%，"
-            f"金标血管占有效视野 {comparison['manual_vessel_percent']:.2f}%。"
-        )
-        if comparison["fov_mask_applied"]:
-            st.caption(
-                "计算已限定在 DRIVE FOV 视野内；"
-                f"视野外被忽略的金标血管像素："
-                f"{comparison['ignored_manual_vessel_pixels_outside_fov']}。"
-            )
-        else:
-            st.caption("没有匹配的 FOV 遮罩，本次指标按整张图计算。")
-
-        st.markdown("#### 同屏查看")
-        st.caption(
-            "叠加图：绿色为预测与金标重合；红色为误检（FP）；"
-            "蓝色为漏检（FN）。AI 预测和金标二值图也并排显示。"
-        )
-        image_columns = st.columns(4)
-        with Image.open(BytesIO(segmentation_result["input_bytes"])) as opened_input:
-            comparison_input = opened_input.convert("RGB")
-        with Image.open(BytesIO(comparison["prediction_mask_png"])) as opened_prediction:
-            comparison_prediction = opened_prediction.copy()
-        with Image.open(BytesIO(comparison["manual_mask_png"])) as opened_manual:
-            comparison_manual = opened_manual.copy()
-        with Image.open(BytesIO(comparison["error_overlay_png"])) as opened_overlay:
-            comparison_overlay = opened_overlay.copy()
-
-        image_columns[0].image(
-            comparison_input,
-            caption="原图",
-            width="stretch",
-        )
-        image_columns[1].image(
-            comparison_prediction,
-            caption="AI 预测（二值）",
-            width="stretch",
-        )
-        image_columns[2].image(
-            comparison_manual,
-            caption="人工金标（二值）",
-            width="stretch",
-        )
-        image_columns[3].image(
-            comparison_overlay,
-            caption="差异叠加",
-            width="stretch",
-        )
-        st.caption(
-            f"本地报告：{comparison['report_path']}。"
-            "Agent 只会读取上面的数值统计，不会收到这些图像像素。"
-        )
-
-        if backend_ready:
-            if st.button(
-                (
-                    "让 Agent 解释这组差异（本地 Qwen）"
-                    if using_local_qwen
-                    else "让 Agent 解释这组差异（会使用智桥 API 额度）"
-                ),
-                key=f"explain_manual_comparison_{agent_provider}",
-            ):
-                question = (
-                    "请根据本次人工金标对比数据，先判断误检和漏检哪一种更突出，"
-                    "再解释可能原因，并给我一个下一步检查建议。"
-                    "请区分数据能证明的事实和推测，不要声称看到了叠加图。"
-                )
-                chat_history = st.session_state.setdefault(chat_history_key, [])
-                try:
-                    with st.spinner(f"正在请求{backend_name}分析差异…"):
-                        explanation = run_chat_turn(
-                            history=list(chat_history),
-                            user_message=question,
-                            provider=agent_provider,
-                            model=model_id,
-                            api_key=api_key,
-                            base_url=base_url,
-                            image_context=(
-                                f"{segmentation_result['input_filename']}，"
-                                f"{comparison['width']}×{comparison['height']}，"
-                                "本地基础输入检查已通过。"
-                            ),
-                            comparison_context=comparison_context,
-                            default_threshold=threshold,
-                            segment_callback=None,
-                            allow_tools=False,
-                        )
-                    chat_history.append({"role": "user", "content": question})
-                    answer = explanation["answer"]
-                    chat_history.append(
-                        {
-                            "role": "assistant",
-                            "content": answer,
-                            "model_used": explanation["model_used"],
-                        }
-                    )
-                    st.markdown(answer)
-                    st.caption(
-                        f"对话模型：{explanation['model_used']}；"
-                        "这段解释也已加入当前后端的 Agent 对话记录。"
-                    )
-                except Exception as error:
-                    st.error(f"Agent 分析失败：{error}")
-        else:
-            if using_local_qwen:
-                st.info("启动本地 Qwen 后，可以让它解释这组差异。")
-            else:
-                st.info("在左侧配置智桥 API Key 后，可以让 Agent 解释这些差异。")
-    elif comparison is not None:
-        st.warning(
-            "已有对比结果，但当前图像、金标或预测已变化。请为当前图片重新分割，"
-            "再重新计算金标对比。"
-        )
-with evaluation_tab:
+        if assistant_entry.get("tool_summary"):
+            next_key = f"photo_history_{agent_provider}_{mode}_{upload_hash}_{manual_label_hash}_{state.threshold}"
+            if next_key != chat_history_key:
+                state[next_key] = list(chat_history[-2:])
+            st.rerun()
+elif page == EVALUATION:
     st.subheader("原始模型评价（固定历史权重）")
-    st.caption("本页独立于侧栏分割模式。请在三模式对比页查看 B14 结果。")
+    st.caption("此处单独评估历史模型。要比较 B14，请到「图像分割」完成分割后选「比较三种模式」。")
     st.warning(
         "这里只评价 DRIVE 训练集留出的 10 张验证图，并且只统计 FOV 视野内像素。"
         "本机 test 目录没有人工血管标注，因此这里不是独立测试成绩，也不是临床合格判断。"
@@ -1020,10 +1252,15 @@ with evaluation_tab:
         )
 
         fixed = evaluation_report["fixed_summary"]
-        for column, (label, metric) in zip(st.columns(4), [
-            ("Dice", "macro_dice"), ("IoU", "macro_iou"),
-            ("灵敏度", "macro_sensitivity"), ("精确率", "macro_precision")
-        ]):
+        for column, (label, metric) in zip(
+            st.columns(4),
+            [
+                ("Dice", "macro_dice"),
+                ("IoU", "macro_iou"),
+                ("灵敏度", "macro_sensitivity"),
+                ("精确率", "macro_precision"),
+            ],
+        ):
             column.metric(label, f"{fixed[metric]:.4f}")
         st.caption("以上为固定阈值下的逐图平均值。下方曲线只用于观察阈值敏感性。")
         latency = evaluation_report["latency"]
@@ -1113,9 +1350,7 @@ with evaluation_tab:
             "best_dice": "Dice 最高",
         }
         error_columns = st.columns(3)
-        for column, example in zip(
-            error_columns, evaluation_report["error_examples"]
-        ):
+        for column, example in zip(error_columns, evaluation_report["error_examples"]):
             with Image.open(example["path"]) as opened_error_image:
                 error_image = opened_error_image.copy()
             column.image(
@@ -1150,31 +1385,5 @@ with evaluation_tab:
             width="stretch",
         )
         st.caption(f"报告同时保存在：{evaluation_report['output_dir']}")
-with log_tab:
-    st.subheader("运行记录")
-    result = st.session_state.get("segment_result")
-    if result is None:
-        st.info("还没有分割记录。")
-    else:
-        st.write(f"输入图片：{result['input_filename']}")
-        st.write(f"阈值：{result['threshold_used']:.2f}")
-        st.write(f"运行设备：{result['device']}")
-        st.write(f"耗时：{result['elapsed_seconds']:.2f} 秒")
-        st.write(f"预测血管像素比例：{result['predicted_vessel_pixel_percent']:.2f}%")
-        st.write(f"分割图：{result['prediction_path']}")
-        st.write(f"概率图：{result['probability_path']}")
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+st.caption("仅用于算法学习与实验对比，不用于医学诊断。")

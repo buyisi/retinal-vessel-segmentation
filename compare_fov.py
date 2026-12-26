@@ -1,4 +1,4 @@
-"""Paired B1, B2 or B3 minus B0 analysis at the preselected operating point."""
+"""Paired B1, B2, B3 or B4 minus B0 analysis at the preselected operating point."""
 import argparse
 import csv
 import json
@@ -63,7 +63,7 @@ def plot_comparison(baseline, candidate, cfg, by_image, variant):
         ax.grid(axis="y", alpha=0.2)
         ax.set_axisbelow(True)
         ax.spines[["top", "right"]].set_visible(False)
-    title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强"}[variant] if chinese else variant
+    title = {"B1": "视野内训练", "B2": "几何增强", "B3": "亮度与对比度增强", "B4": "BCE + Soft Dice"}[variant] if chinese else variant
     fig.suptitle(f"{title} vs B0   /   Dice @ {cfg['threshold']:.2f}", fontsize=16)
     fig.savefig(candidate / "comparison.png", dpi=160)
     plt.close(fig)
@@ -81,8 +81,11 @@ def main(baseline, candidate, plot=False):
             probability=0.5, brightness=[0.9, 1.1], contrast=[0.9, 1.1],
             center="per-channel spatial mean", order="contrast then brightness")):
         variant = "B3"
+    elif other == dict(cfg, loss=dict(bce_weight=0.5, dice_weight=0.5, smooth=1e-6,
+                                     scope="full image, per-image soft Dice")):
+        variant = "B4"
     else:
-        raise ValueError("Expected B1, B2 or B3 with all other settings matching B0")
+        raise ValueError("Expected B1, B2, B3 or B4 with all other settings matching B0")
     tag_b = variant.lower()
     a, b = [per_image(d, cfg) for d in (baseline, candidate)]
     metrics = ("dice", "iou", "sensitivity", "precision", "specificity", "fp", "fn")

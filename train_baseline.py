@@ -1,4 +1,4 @@
-"""Train B0 through B3 from scratch. Historical train.py stays separate."""
+"""Train B0 through B4 from scratch. Historical train.py stays separate."""
 import os
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import argparse
@@ -87,7 +87,19 @@ def augment_geometry(images, labels, generator):
             F.grid_sample(labels[:, None], grid, mode="nearest", **opts)[:, 0])
 
 
-def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, lighting=False):
+B4_LOSS = dict(bce_weight=0.5, dice_weight=0.5, smooth=1e-6, scope="full image, per-image soft Dice")
+
+
+def soft_dice_loss(logits, labels):
+    """Use continuous vessel probabilities; the fixed threshold is only for evaluation."""
+    probability = logits.sigmoid()
+    overlap = (probability * labels).sum(dim=(-2, -1))
+    mass = probability.sum(dim=(-2, -1)) + labels.sum(dim=(-2, -1))
+    eps = B4_LOSS["smooth"]
+    return (1 - (2 * overlap + eps) / (mass + eps)).mean()
+
+
+def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, lighting=False, bce_dice=False):
     out.mkdir()
     random.seed(seed)
     np.random.seed(seed)
@@ -100,10 +112,13 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, 
     weights = out / "best.pth"
     with (out / "history.csv").open("w", newline="") as f:
         log = csv.writer(f)
-        log.writerow(["epoch", "train_bce", "validation_macro_dice"])
+        columns = ["epoch", "train_bce", "validation_macro_dice"]
+        if bce_dice:
+            columns.extend(["train_soft_dice_loss", "train_combined_loss"])
+        log.writerow(columns)
         for epoch in range(1, EPOCHS + 1):
             model.train()
-            total = 0
+            total = total_bce = total_dice = 0
             for idx in torch.randperm(len(xs), generator=order).split(BATCH):
                 optimizer.zero_grad(set_to_none=True)
                 images, labels = xs[idx], ys[idx]
@@ -113,7 +128,13 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, 
                     images = augment_lighting(images, augmentation_rng)
                 logits = model(images).squeeze(1)
                 bce = torch.nn.functional.binary_cross_entropy_with_logits
-                if fovs is None:
+                if bce_dice:
+                    pixel_loss = bce(logits, labels)
+                    overlap_loss = soft_dice_loss(logits, labels)
+                    loss = B4_LOSS["bce_weight"] * pixel_loss + B4_LOSS["dice_weight"] * overlap_loss
+                    total_bce += pixel_loss.item() * len(idx)
+                    total_dice += overlap_loss.item() * len(idx)
+                elif fovs is None:
                     loss = bce(logits, labels)
                 else:
                     # Normalize by the number of in-field pixels in this batch.
@@ -123,7 +144,10 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, 
                 optimizer.step()
                 total += loss.item() * len(idx)
             score = validation(model, validation_set)
-            log.writerow([epoch, total / len(xs), score])
+            if bce_dice:
+                log.writerow([epoch, total_bce / len(xs), score, total_dice / len(xs), total / len(xs)])
+            else:
+                log.writerow([epoch, total / len(xs), score])
             f.flush()
             if score > best:
                 best, best_epoch = score, epoch
@@ -138,6 +162,7 @@ def train(seed, out, device, xs, ys, validation_set, fovs=None, geometry=False, 
 def main():
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group()
+    group.add_argument("--bce-dice", action="store_true", help="B4: equal BCE and soft Dice weights")
     group.add_argument("--lighting", action="store_true", help="B3: random brightness and contrast")
     group.add_argument("--geometry", action="store_true", help="B2: paired horizontal flips and rotations")
     group.add_argument("--fov-only", action="store_true", help="B1: restrict BCE to the DRIVE field of view")
@@ -150,7 +175,9 @@ def main():
     torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(True)
     experiment = "E05"
-    if args.lighting:
+    if args.bce_dice:
+        experiment = "B4"
+    elif args.lighting:
         experiment = "B3"
     elif args.geometry:
         experiment = "B2"
@@ -162,6 +189,8 @@ def main():
                   seeds=SEEDS, batch=BATCH, torch=torch.__version__, monai=monai.__version__,
                   device=str(device), loss="BCE FOV" if fov_only else "BCE full image", optimizer="Adam lr=0.001 wd=5e-5",
                   selection="earliest maximum validation macro Dice")
+    if args.bce_dice:
+        config["loss"] = B4_LOSS
     if args.lighting:
         config["lighting"] = LIGHTING
     if args.geometry:
@@ -175,7 +204,8 @@ def main():
     validation_set = list(samples(VALID, device, False))
     results = []
     for seed in SEEDS:
-        results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs, args.geometry, args.lighting))
+        results.append(train(seed, out / str(seed), device, xs, ys, validation_set, fovs,
+                             geometry=args.geometry, lighting=args.lighting, bce_dice=args.bce_dice))
         (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf8")
     scores = [r["macro_dice"] for r in results]
     print(out, np.mean(scores), np.std(scores, ddof=1))

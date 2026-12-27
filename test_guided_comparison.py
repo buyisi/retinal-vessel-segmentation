@@ -33,7 +33,12 @@ class ArchiveTests(unittest.TestCase):
                 self.assertNotIn("..", Path(path).parts)
             for k, scores in r["scores"].items():
                 self.assertEqual(bool(scores), r["split"] != "unlabelled")
-                self.assertTrue(all(0 <= v <= 1 for v in scores.values()))
+                self.assertTrue(
+                    all(
+                        0 <= v and (k in {"fp", "fn", "fragments_per_1000"} or v <= 1)
+                        for k, v in scores.items()
+                    )
+                )
                 self.assertTrue(compare([(r, k)])["sources"])
         self.assertNotIn("thin_recall", metrics_at(data["B10-42"], "0.40"))
         self.assertNotIn("thick_recall", metrics_at(data["B9-42"]))
@@ -130,6 +135,10 @@ class ArchiveTests(unittest.TestCase):
             "study_pages",
             "model_modes",
             "version_library",
+            "lesson_agent",
+            "course",
+            "image_evidence",
+            "learning_report",
         ]:
             tree = ast.parse((ROOT / (name + ".py")).read_text(encoding="utf8"))
             for node in ast.walk(tree):

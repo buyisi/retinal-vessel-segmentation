@@ -34,6 +34,7 @@ def run():
         check()
 
     check(0)
+    workspace("图像分割")
     app.file_uploader(key="image_upload").upload("bad.png", b"bad", "image/png").run()
     assert app.error and "segment_result" not in state
     app.button[0].click().run()
@@ -74,12 +75,11 @@ def run():
     check(3)
     assert len(state["mode_results"][0]) == 3
     print("Three modes", [(r["模式"], r["Dice"]) for r in state["mode_results"][0]], flush=True)
-    workspace("运行记录")
-    workspace("学习助手")
-    with patch("agent.chat_completion") as service:
-        click("study_prompt_0")
+    workspace("历史记录")
+    workspace("实验学习")
+    with patch("lesson_agent.choice") as service:
         assert "21_training" not in str(state["study_history"])
-        assert "B10-42" in state["study_history"][-1]["content"]
+        assert state["active_lesson"][0] == "B10-42"
         service.assert_not_called()
     workspace("图像分割")
     assert state["manual_comparison_result"]["dice"] == report["dice"]

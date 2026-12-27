@@ -8,8 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 from model_modes import MODES, FIXED, available, predict, compare_modes
 from version_library import versions, fmt
-from study_pages import version_page, experiments_page, select_version
-from ui_agent import learning_page
+from study_pages import version_page, experiments_page, select_version, path_page, history_page
 
 import streamlit as st
 from PIL import Image, ImageChops, ImageStat, UnidentifiedImageError
@@ -129,15 +128,15 @@ def persist_comparison_result(comparison, segmentation_result, label_name):
 
 
 st.set_page_config(
-    page_title="眼底血管分割学习助手",
+    page_title="眼底血管分割实验学习助手",
     page_icon="🩺",
     layout="wide",
 )
 
 
 state = st.session_state
-ANALYSIS, VERSIONS, EXPERIMENTS, CHAT, LOG = "图像分割", "模型版本", "实验记录", "学习助手", "运行记录"
-PAGES = (ANALYSIS, VERSIONS, EXPERIMENTS, CHAT, LOG)
+VERSIONS, EXPERIMENTS, PATH, ANALYSIS, LOG = "实验学习", "实验对比", "学习路径", "图像分割", "历史记录"
+PAGES = (VERSIONS, EXPERIMENTS, PATH, ANALYSIS, LOG)
 STEPS = ("上传原图", "固定推理", "查看结果", "对比验证")
 state.setdefault("stage", 0)
 state.setdefault("mode", next((uid for uid in FIXED if available(uid)), FIXED[0]))
@@ -146,7 +145,7 @@ session_dir = OUTPUT_DIR / "ui" / state.setdefault("session_id", uuid4().hex)
 
 
 def go_chat():
-    state.workspace = CHAT
+    state.workspace = VERSIONS
 
 
 def start_prediction():
@@ -348,7 +347,7 @@ def select_image():
             except (OSError, ValueError):
                 st.caption("示例暂不可用，请上传自己的图片。")
     st.button(
-        "只想查实验或学习概念？打开项目知识库",
+        "进入实验学习与问答",
         type="tertiary",
         on_click=go_chat,
         icon=":material/menu_book:",
@@ -662,13 +661,13 @@ st.html(PROJECT_ROOT / "workspace.css")
 st.html("""
 <div class="mast">
 <span class="eye-mark" aria-hidden="true"></span>
-<div><small>RETINA LAB</small><h1>眼底血管分割学习助手</h1></div>
-<span class="local">● &nbsp;本机分割</span></div>
+<div><small>RETINA LAB</small><h1>眼底血管分割实验学习助手</h1></div>
+<span class="local">● &nbsp;实验档案</span></div>
 """)
 page = st.segmented_control(
     "工作区",
     PAGES,
-    default=ANALYSIS,
+    default=VERSIONS,
     required=True,
     width="stretch",
     key="workspace",
@@ -687,7 +686,7 @@ image_check = None
 image_bytes = None
 upload_hash = None
 
-if uploaded_file is not None:
+if page == ANALYSIS and uploaded_file is not None:
     try:
         image_bytes = uploaded_file.getvalue()
         upload_hash = sha256(image_bytes).hexdigest()
@@ -707,7 +706,7 @@ manual_label_hash = None
 manual_label_image = None
 manual_label_error = None
 manual_label_size = None
-if manual_label_file is not None:
+if page == ANALYSIS and manual_label_file is not None:
     try:
         manual_label_bytes = manual_label_file.getvalue()
         manual_label_hash = sha256(manual_label_bytes).hexdigest()
@@ -720,10 +719,10 @@ if manual_label_file is not None:
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as error:
         manual_label_error = str(error)
 signature = (upload_hash, manual_label_hash, threshold)
-if st.session_state.get("compare_signature") != signature:
+if page == ANALYSIS and st.session_state.get("compare_signature") != signature:
     st.session_state.pop("mode_results", None)
     st.session_state["compare_signature"] = signature
-if st.session_state.get("active_segment") != (upload_hash, mode, threshold):
+if page == ANALYSIS and st.session_state.get("active_segment") != (upload_hash, mode, threshold):
     for key in (
         "segment_result",
         "manual_comparison_result",
@@ -780,11 +779,12 @@ if page == ANALYSIS:
         else:
             modes_page()
 elif page == LOG:
+    history_page()
     log_page()
 elif page == VERSIONS:
     version_page()
 elif page == EXPERIMENTS:
     experiments_page()
-elif page == CHAT:
-    learning_page()
+elif page == PATH:
+    path_page()
 st.caption("仅用于算法学习与实验对比，不用于医学诊断。")

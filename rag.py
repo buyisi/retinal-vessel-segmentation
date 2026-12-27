@@ -79,7 +79,7 @@ class NeuralIndex:
                 for start in range(0, len(self.keys), 8)
             ]
         )
-        # With fewer than 100 normalized passages, exact cosine search stays in this process.
+        # Exact cosine search over the project knowledge base stays in this process.
         self.vectors = vectors
 
     def forward(self, model, texts):
@@ -168,10 +168,12 @@ def scope(question, docs):
 
 
 class Engine:
-    def __init__(self):
+    def __init__(self, extra=None):
         from rank_bm25 import BM25Okapi
 
         self.docs = read_docs()
+        if extra:
+            self.docs.update(extra)
         self.passages = {k: d["title"] + "。" + d["text"] for k, d in self.docs.items()}
         self.bm = BM25Okapi([list(tokens(t)) for t in self.passages.values()])
         self.lock = RLock()

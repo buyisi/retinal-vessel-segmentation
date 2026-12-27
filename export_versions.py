@@ -11,7 +11,19 @@ from build_knowledge import ROOT, RUNS
 OUT = ROOT / "outputs"
 DIRS = [OUT / (f"B{i}" if i else "E05") / f"20261226-{stamp}" for i, stamp in enumerate(RUNS)]
 SEEDS = ("42", "123", "2026")
-FIELDS = ("dice", "iou", "sensitivity", "precision", "specificity", "ap", "thin_recall", "thick_recall")
+FIELDS = (
+    "dice",
+    "iou",
+    "sensitivity",
+    "precision",
+    "specificity",
+    "ap",
+    "thin_recall",
+    "thick_recall",
+    "fp",
+    "fn",
+    "fragments_per_1000",
+)
 CONCLUSIONS = [
     "全图 BCE 基线，用相同训练预算与后续单次划分实验比较。",
     "仅在视野内计算 BCE，平均 Dice 高于 B0，灵敏度下降。",
@@ -118,6 +130,65 @@ def split_version(d, tag, seed, p, meta):
     return record
 
 
+def extend_record(r):
+    """Build a portable read-only view. Local image files never enter this document."""
+    from datetime import datetime
+
+    tag = r["experiment"]
+    config = r["config"]
+    r["schema_version"] = 2
+    r["run_time"] = (
+        None
+        if tag == "V1.0"
+        else datetime.strptime(DIRS[int(tag[1:])].name, "%Y%m%d-%H%M%S").isoformat(sep=" ")
+    )
+    r["n_images"] = {"holdout": 10, "cv": 20, "unlabelled": 20}[r["split"]]
+    aggregate = r["id"] == "B13-single"
+    config["ensemble"] = r["id"].endswith("-ensemble")
+    config["preprocessing"] = (
+        "历史训练未记录，重评使用 " if tag == "V1.0" else ""
+    ) + "RGB · 双三次缩放 · 像素值除以 255"
+    config["inference"] = (
+        "三份权重等权平均概率"
+        if config["ensemble"]
+        else "三个成员独立推理后平均分数" if aggregate else "单模型概率"
+    ) + " · 双线性还原原尺寸 · 视野内二值化"
+    r["sources"].append("drive_protocol.py")
+    if tag != "V1.0":
+        r["sources"].append("train_baseline.py")
+    r["log"] = []
+    for item in r["weights"]:
+        path = ROOT / Path(item["file"]).parent / "history.csv"
+        if tag == "V1.0" or not path.exists():
+            continue
+        data = rows(path)
+        assert len(data) == config["epochs"]
+        field = next(
+            x for x in ("train_combined_loss", "train_tversky_loss", "train_bce") if x in data[0]
+        )
+        r["log"].append(
+            dict(
+                source=file_ref(path),
+                field=field,
+                first=round(float(data[0][field]), 7),
+                last=round(float(data[-1][field]), 7),
+            )
+        )
+    if r["split"] == "holdout":
+        per = ROOT / Path(r["sources"][0]).parent / "per_image_metrics.csv"
+        r["sources"].append(file_ref(per))
+        data = rows(per)
+        for key, metrics in r["scores"].items():
+            group = [x for x in data if float(x["threshold"]) == float(key)]
+            if len(group) != 10 or len(set(x["image_id"] for x in group)) != 10:
+                raise ValueError(per)
+            for name in ("fp", "fn"):
+                metrics[name] = mean(int(x[name]) for x in group)
+    if r["split"] == "cv":
+        r["sources"].append(file_ref(DIRS[12] / "protocol.json"))
+    r["sources"] = list(dict.fromkeys(r["sources"]))
+
+
 def build():
     records = {}
 
@@ -143,7 +214,11 @@ def build():
                 group = [r for r in table if r["seed"] == seed]
                 if len({r["image_id"] for r in group}) != 10:
                     raise ValueError(path)
-                for k, suffix in (("thin_recall", "_recall"), ("thick_recall", "_thick_recall")):
+                for k, suffix in (
+                    ("thin_recall", "_recall"),
+                    ("thick_recall", "_thick_recall"),
+                    ("fragments_per_1000", "_fragments_per_1000"),
+                ):
                     col = tag.lower() + suffix
                     if col in group[0]:
                         record["scores"]["0.35"][k] = round(mean(float(r[col]) for r in group), 8)
@@ -236,6 +311,7 @@ def build():
             )
         )
     for r in records.values():
+        extend_record(r)
         if not (ROOT / r["figure"]).is_file():
             raise FileNotFoundError(r["figure"])
     dest = ROOT / "knowledge/versions.json"

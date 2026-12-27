@@ -16,6 +16,9 @@ METRICS = {
     "thick_recall": "粗中心线召回",
     "specificity": "特异度",
     "ap": "AP",
+    "fp": "平均误检像素",
+    "fn": "平均漏检像素",
+    "fragments_per_1000": "每千点额外片段",
 }
 SPLITS = {"holdout": "单次验证", "cv": "内部五折", "unlabelled": "全量训练 · 无金标测试图"}
 
@@ -105,6 +108,15 @@ def format_config(r):
             if sched
             else "固定学习率"
         )
+    params.update(
+        {
+            "增强": params.get("增强", "未记录"),
+            "预处理": cfg.get("preprocessing", "未记录"),
+            "推理方式": cfg.get("inference", "未记录"),
+            "概率集成": ("是" if cfg.get("ensemble") else "否") if "ensemble" in cfg else "未记录",
+            "实验时间": r.get("run_time") or "未记录",
+        }
+    )
     return params
 
 

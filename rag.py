@@ -12,7 +12,7 @@ import unicodedata
 ROOT = Path(__file__).resolve().parent
 MODEL_ROOT = ROOT / "models/rag"
 METHODS = ("bm25", "dense", "hybrid", "rerank", "guarded", "cached")
-VERSION = "b16.5"
+VERSION = "b18.1"
 REFUSAL = "现有项目资料不足，无法可靠回答。可询问 B0–B15 的实验记录、分割指标或使用方法。"
 NO_TEST = "B14 的测试图缺少血管金标，无法给出独立测试分数。B12、B13 属于内部验证。[1]"
 
@@ -54,10 +54,7 @@ class NeuralIndex:
     """Exact inner product on normalized vectors. No pickle or external server."""
 
     def __init__(self, passages):
-        import subprocess
-        import sys
         import numpy as np
-        import weakref
         import torch
         from transformers import AutoModel, AutoTokenizer, AutoModelForSequenceClassification
 
@@ -82,16 +79,8 @@ class NeuralIndex:
                 for start in range(0, len(self.keys), 8)
             ]
         )
-        self.worker = subprocess.Popen(
-            [sys.executable, "-u", str(ROOT / "rag_faiss.py"), *map(str, vectors.shape)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        )
-        weakref.finalize(self, self.worker.terminate)
-        self.worker.stdin.write(vectors.tobytes())
-        self.worker.stdin.flush()
-        if self.worker.stdout.read(2) != b"OK":
-            raise RuntimeError("FAISS worker failed to initialize")
+        # With fewer than 100 normalized passages, exact cosine search stays in this process.
+        self.vectors = vectors
 
     def forward(self, model, texts):
         tokenizer, network = model
@@ -107,12 +96,8 @@ class NeuralIndex:
         query = self.encode(["为这个句子生成表示以用于检索相关文章：" + question])
         import numpy as np
 
-        self.worker.stdin.write(query.tobytes())
-        self.worker.stdin.flush()
-        ids = np.frombuffer(self.worker.stdout.read(len(self.keys) * 8), dtype=np.int64)
-        if len(ids) != len(self.keys):
-            raise RuntimeError("FAISS worker stopped")
-        return [self.keys[i] for i in ids if i >= 0]
+        ids = np.argsort(-(self.vectors @ query[0]), kind="stable")
+        return [self.keys[i] for i in ids]
 
     def rerank(self, question, keys):
         pairs = [(question, self.passages[k]) for k in keys]
@@ -279,7 +264,7 @@ class Engine:
                 except (OSError, RuntimeError, ValueError):
                     if not guarded:
                         raise
-                    self.failure = "FAISS"
+                    self.failure = "dense"
                     self.neural = None
                     return self.search(question, method)
                 order = dense if method == "dense" else fusion(lex, dense)

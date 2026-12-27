@@ -1,4 +1,4 @@
-/* B17 • local analysis workspace */
+/* B18 • local analysis and experiment archive */
 :root { --ink:#112e37; --muted:#516a72; --sea:#086962; --edge:#d7e4e5; }
 .stApp {background:#f4f8f8; color:var(--ink); font-family:"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif}
 [data-testid="stHeader"]{background:transparent;height:2.4rem;}
@@ -32,8 +32,13 @@ button[data-variant="segmented_control"][aria-checked="true"]{background:#e1f4ee
 [data-testid="stMainBlockContainer"] .mast h1 {padding:0!important;margin:0!important}
 .st-key-preview [data-testid="stVerticalBlock"],.st-key-config [data-testid="stVerticalBlock"]{gap:10px}
 
+.version-fields{margin:0;font-size:14px;line-height:1.45}
+.version-fields div{display:grid;grid-template-columns:6em 1fr;gap:10px;padding:6px 0;border-bottom:1px solid #edf3f3}
+.version-fields div:last-child{border-bottom:0}
+.version-fields dt{color:var(--muted);font-weight:500}
+.version-fields dd{margin:0;color:var(--ink);overflow-wrap:anywhere}
 .st-key-workspace button p{font-weight:600;white-space:nowrap}
-.st-key-filebox,.st-key-example,.st-key-preview,.st-key-config,.st-key-report,.st-key-nextsteps{background:white;border:1px solid var(--edge);padding:22px;border-radius:16px;}
+.st-key-record,.st-key-filebox,.st-key-example,.st-key-preview,.st-key-config,.st-key-report,.st-key-nextsteps{background:white;border:1px solid var(--edge);padding:22px;border-radius:16px;}
 .st-key-filebox [data-testid="stFileUploaderDropzone"]{background:#f1faf8;border:1.5px dashed #79b6af;min-height:122px;border-radius:12px;display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:8px}
 [data-testid="stFileUploaderDropzone"] button{background:#fff;border:1px solid #a5c4c2;color:var(--sea)}
 .st-key-example img,.st-key-preview img,[data-testid="stImage"] img {border-radius:10px}
@@ -74,11 +79,15 @@ button[data-variant="segmented_control"][aria-checked="true"]{background:#e1f4ee
  .st-key-workspace button p{font-size:12px}
 }
 
-.st-key-nextsteps {height:fit-content}
+.st-key-nextsteps,.st-key-record,.st-key-example {height:fit-content}
+.st-key-example [data-testid='stImage']{margin:0 auto}
+.st-key-workspace button {min-width:0!important}
 .st-key-report [data-testid="stImage"]{margin:0 auto}
 .st-key-nextsteps p{line-height:1.55}
 .st-key-nextsteps [data-testid="stVerticalBlock"]{gap:12px}
 @media(max-width:760px){
  .st-key-report [data-testid="stImage"] img {max-height:235px}
+ :is(.st-key-goldgrid,.st-key-modesgrid,.st-key-report) [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"]) {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+ :is(.st-key-goldgrid,.st-key-modesgrid,.st-key-report) [data-testid="stColumn"] {min-width:0!important;width:100%!important}
  .st-key-nextsteps [data-testid="stVerticalBlock"]{gap:8px}
 }

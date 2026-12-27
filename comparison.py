@@ -37,9 +37,7 @@ def compare_prediction_to_manual(
 
     expected_size = original_image.size
     if prediction_image.size != expected_size:
-        raise ValueError(
-            f"预测图尺寸 {prediction_image.size} 与原图 {expected_size} 不一致。"
-        )
+        raise ValueError(f"预测图尺寸 {prediction_image.size} 与原图 {expected_size} 不一致。")
     if manual_image.size != expected_size:
         raise ValueError(
             f"人工标注尺寸 {manual_image.size} 与原图 {expected_size} 不一致。"
@@ -47,7 +45,11 @@ def compare_prediction_to_manual(
         )
 
     prediction = np.asarray(prediction_image) >= binary_threshold
-    reference = np.asarray(manual_image) >= binary_threshold
+    labels = np.asarray(manual_image)
+    levels = np.unique(labels)
+    if len(levels) > 2 or (len(levels) == 2 and not (levels[0] == 0 and levels[1] in (1, 255))):
+        raise ValueError("请使用二值金标，黑色背景为 0，白色血管为 1 或 255。请勿上传原图或概率图。")
+    reference = labels > 0
 
     fov_applied = False
     if fov_mask_path:
@@ -57,15 +59,27 @@ def compare_prediction_to_manual(
                 fov_image = opened_fov.convert("L")
                 fov_image.load()
             if fov_image.size != expected_size:
-                raise ValueError(
-                    f"FOV 遮罩尺寸 {fov_image.size} 与原图 {expected_size} 不一致。"
-                )
+                raise ValueError(f"FOV 遮罩尺寸 {fov_image.size} 与原图 {expected_size} 不一致。")
             valid = np.asarray(fov_image) > 0
             fov_applied = True
         else:
             valid = np.ones((expected_size[1], expected_size[0]), dtype=bool)
     else:
         valid = np.ones((expected_size[1], expected_size[0]), dtype=bool)
+
+    from scipy.ndimage import distance_transform_edt
+    from skimage.morphology import skeletonize
+
+    if not np.any(reference & valid) or (reference[valid]).all():
+        raise ValueError("有效区域的标注必须同时包含血管和背景，不能使用空图或视野掩膜。")
+    center = skeletonize(reference) & valid
+    distance = distance_transform_edt(reference)
+    points = {}
+    for size, region in (("thin", distance <= 2), ("thick", distance > 2)):
+        selected = center & region
+        points[size + "_points"] = int(selected.sum())
+        points[size + "_hits"] = int((selected & prediction).sum())
+        points[size + "_recall"] = float(prediction[selected].mean()) if selected.any() else None
 
     tp_mask = prediction & reference & valid
     fp_mask = prediction & ~reference & valid
@@ -88,12 +102,8 @@ def compare_prediction_to_manual(
     accuracy = (tp + tn) / valid_pixels if valid_pixels else 0.0
 
     ignored_gold_pixels = int(np.count_nonzero(reference & ~valid))
-    predicted_percent = (
-        100 * (tp + fp) / valid_pixels if valid_pixels else 0.0
-    )
-    reference_percent = (
-        100 * (tp + fn) / valid_pixels if valid_pixels else 0.0
-    )
+    predicted_percent = 100 * (tp + fp) / valid_pixels if valid_pixels else 0.0
+    reference_percent = 100 * (tp + fn) / valid_pixels if valid_pixels else 0.0
 
     base = np.asarray(original_image, dtype=np.float32)
     overlay = base.copy()
@@ -113,6 +123,7 @@ def compare_prediction_to_manual(
     return {
         "width": expected_size[0],
         "height": expected_size[1],
+        **points,
         "tp": tp,
         "fp": fp,
         "fn": fn,
